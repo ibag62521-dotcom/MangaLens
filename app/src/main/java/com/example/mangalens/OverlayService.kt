@@ -12,6 +12,7 @@ import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Typeface
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.ImageReader
@@ -20,6 +21,9 @@ import android.media.projection.MediaProjectionManager
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.text.StaticLayout
+import android.text.TextPaint
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -29,6 +33,7 @@ import android.widget.TextView
 import android.widget.Toast
 import kotlinx.coroutines.*
 import kotlin.math.abs
+import kotlin.math.sqrt
 
 class OverlayService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -73,6 +78,16 @@ class OverlayService : Service() {
         )
         translator = MangaTranslator(intent.getStringExtra("lang") ?: "ja")
         addButton()
+        // 첫 번역이 빨라지도록 시작할 때 번역 모델을 미리 준비합니다.
+        scope.launch {
+            try {
+                translator?.prepare()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                toast("번역 모델을 받지 못했어요. 인터넷을 확인해 주세요")
+            }
+        }
         return START_NOT_STICKY
     }
 
@@ -135,7 +150,7 @@ class OverlayService : Service() {
         button?.visibility = View.INVISIBLE
         scope.launch {
             try {
-                delay(200) // 버튼이 사라진 뒤 캡처
+                delay(80) // 버튼이 사라진 뒤 캡처
                 val bitmap = grab()
                 button?.visibility = View.VISIBLE
                 button?.text = "…"
@@ -190,18 +205,24 @@ class OverlayService : Service() {
         val layer = FrameLayout(this)
         layer.setOnClickListener { clearOverlay() }
         val views = bubbles.map { bubble ->
-            val width = maxOf(bubble.box.width() + dp(8), dp(64))
+            val box = bubble.box
+            // 세로쓰기 자리는 좁으므로 가로 글씨가 들어가도록 폭을 넓힙니다.
+            val wanted = if (bubble.vertical) sqrt(box.width().toFloat() * box.height()).toInt() else 0
+            val width = maxOf(box.width(), wanted, bubble.glyph * 3) + dp(6)
+            val height = maxOf(box.height(), bubble.glyph) + dp(6)
             val view = TextView(this).apply {
                 text = bubble.text
                 gravity = Gravity.CENTER
-                setTextColor(Color.BLACK)
-                background = rounded(Color.parseColor("#F7FFFFFF"), 10)
-                setPadding(dp(4), dp(2), dp(4), dp(2))
-                minHeight = bubble.box.height()
-                textSize = 13f
+                includeFontPadding = false
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(if (Color.luminance(bubble.background) > 0.4f) Color.BLACK else Color.WHITE)
+                background = rounded(bubble.background, 8)
+                setPadding(dp(2), dp(2), dp(2), dp(2))
+                setTextSize(TypedValue.COMPLEX_UNIT_PX, fit(bubble, width - dp(4), height - dp(4)))
+                minHeight = height
             }
             layer.addView(view, FrameLayout.LayoutParams(width, -2))
-            view to bubble.box
+            view to box
         }
         overlay = layer
         wm.addView(layer, params(-1, -1))
@@ -210,7 +231,7 @@ class OverlayService : Service() {
             layer.getLocationOnScreen(origin)
             views.forEach { (view, box) ->
                 view.x = (box.centerX() - view.width / 2 - origin[0]).toFloat()
-                view.y = (box.top - origin[1]).toFloat()
+                view.y = (box.centerY() - view.height / 2 - origin[1]).toFloat()
             }
         }
         // 번역을 지울 때도 쓸 수 있게 버튼을 맨 위로 올립니다.
@@ -219,6 +240,24 @@ class OverlayService : Service() {
             wm.removeView(it)
             wm.addView(it, lp)
         }
+    }
+
+    // 원문 글자 크기에서 시작해 자리에 들어갈 때까지 줄입니다.
+    private fun fit(bubble: Bubble, width: Int, height: Int): Float {
+        val min = dp(9).toFloat()
+        var size = maxOf(bubble.glyph * 0.95f, min)
+        val paint = TextPaint().apply { typeface = Typeface.DEFAULT_BOLD }
+        while (size > min) {
+            paint.textSize = size
+            val layout = StaticLayout.Builder
+                .obtain(bubble.text, 0, bubble.text.length, paint, width)
+                .setIncludePad(false)
+                .build()
+            val longest = bubble.text.split(" ").maxOf { paint.measureText(it) }
+            if (layout.height <= height && longest <= width) break
+            size -= 1f
+        }
+        return size
     }
 
     private fun clearOverlay() {
