@@ -3,127 +3,92 @@ package com.example.mangalens
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Rect
-import com.google.mlkit.nl.translate.TranslateLanguage
-import com.google.mlkit.nl.translate.Translation
-import com.google.mlkit.nl.translate.TranslatorOptions
-import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.text.TextRecognition
-import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
-import com.google.mlkit.vision.text.latin.TextRecognizerOptions
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.tasks.await
-import java.util.concurrent.ConcurrentHashMap
+import android.util.Base64
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 
 // glyph: 원문 글자 하나의 크기(px), background: 말풍선 바탕색
 data class Bubble(val box: Rect, val text: String, val glyph: Int, val vertical: Boolean, val background: Int)
 
-private data class Line(val box: Rect, val text: String) {
-    val vertical get() = box.height() > box.width() * 1.2f
-    val glyph get() = minOf(box.width(), box.height())
-}
+class ApiException(val code: Int, message: String) : Exception(message)
 
-private const val SCALE = 1.5f
+private const val MODEL = "gemini-3.5-flash-lite"
 
-class MangaTranslator(private val lang: String) {
-    private val recognizer =
-        if (lang == "ja") TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
-        else TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+class MangaTranslator(private val lang: String, private val key: String) {
 
-    private val translator = Translation.getClient(
-        TranslatorOptions.Builder()
-            .setSourceLanguage(if (lang == "ja") TranslateLanguage.JAPANESE else TranslateLanguage.ENGLISH)
-            .setTargetLanguage(TranslateLanguage.KOREAN)
-            .build()
-    )
+    suspend fun translate(bitmap: Bitmap): List<Bubble> = withContext(Dispatchers.IO) {
+        val jpeg = ByteArrayOutputStream().also { bitmap.compress(Bitmap.CompressFormat.JPEG, 85, it) }
+        val source = if (lang == "ja") "Japanese" else "English"
+        val prompt = """
+            This is a phone screenshot of a $source manga page.
+            Find every speech bubble, thought and narration box inside the manga artwork and translate it into natural, colloquial Korean.
+            Read the whole page first so that tone, speaker and context are consistent. Japanese vertical text reads right to left.
+            Merge all columns of one bubble into one item. Ignore furigana, browser or app UI, the status bar, Korean text,
+            small sound effects, and items that are only punctuation.
+            Return a JSON array. Each item: {"box_2d":[ymin,xmin,ymax,xmax] tightly around the original text, normalized to 0-1000,
+            "ko":"translation", "size": height of one original character normalized to 0-1000 of the image height,
+            "vertical": true or false}. Return [] if there is nothing to translate.
+        """.trimIndent()
 
-    suspend fun prepare() { translator.downloadModelIfNeeded().await() }
+        val parts = JSONArray()
+            .put(JSONObject().put("inline_data", JSONObject()
+                .put("mime_type", "image/jpeg")
+                .put("data", Base64.encodeToString(jpeg.toByteArray(), Base64.NO_WRAP))))
+            .put(JSONObject().put("text", prompt))
+        val body = JSONObject()
+            .put("contents", JSONArray().put(JSONObject().put("parts", parts)))
+            .put("generationConfig", JSONObject().put("responseMimeType", "application/json"))
 
-    private val cache = ConcurrentHashMap<String, String>()
+        val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$MODEL:generateContent")
+        val http = url.openConnection() as HttpURLConnection
+        val response = try {
+            http.requestMethod = "POST"
+            http.connectTimeout = 10000
+            http.readTimeout = 30000
+            http.doOutput = true
+            http.setRequestProperty("Content-Type", "application/json")
+            http.setRequestProperty("x-goog-api-key", key)
+            http.outputStream.use { it.write(body.toString().toByteArray()) }
+            if (http.responseCode != 200) {
+                val error = http.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                val message = runCatching { JSONObject(error).getJSONObject("error").getString("message") }
+                    .getOrDefault("")
+                throw ApiException(http.responseCode, message)
+            }
+            http.inputStream.bufferedReader().use { it.readText() }
+        } finally {
+            http.disconnect()
+        }
+        parse(response, bitmap)
+    }
 
-    suspend fun translate(bitmap: Bitmap): List<Bubble> {
-        // 작은 글자를 잘 읽도록 확대해서 인식한 뒤 좌표를 되돌립니다.
-        val big = Bitmap.createScaledBitmap(
-            bitmap, (bitmap.width * SCALE).toInt(), (bitmap.height * SCALE).toInt(), true
-        )
-        val result = recognizer.process(InputImage.fromBitmap(big, 0)).await()
-        big.recycle()
-
-        val lines = result.textBlocks.flatMap { it.lines }.mapNotNull { line ->
-            val b = line.boundingBox ?: return@mapNotNull null
+    private fun parse(response: String, bitmap: Bitmap): List<Bubble> {
+        val parts = JSONObject(response).getJSONArray("candidates").getJSONObject(0)
+            .getJSONObject("content").getJSONArray("parts")
+        val text = (0 until parts.length()).joinToString("") { parts.getJSONObject(it).optString("text") }
+        val items = JSONArray(text.substring(text.indexOf('['), text.lastIndexOf(']') + 1))
+        val w = bitmap.width
+        val h = bitmap.height
+        return (0 until items.length()).mapNotNull { i ->
+            val item = items.optJSONObject(i) ?: return@mapNotNull null
+            val b = item.optJSONArray("box_2d") ?: return@mapNotNull null
+            val ko = item.optString("ko").trim()
             val box = Rect(
-                (b.left / SCALE).toInt(), (b.top / SCALE).toInt(),
-                (b.right / SCALE).toInt(), (b.bottom / SCALE).toInt()
+                (b.optInt(1) * w / 1000).coerceIn(0, w), (b.optInt(0) * h / 1000).coerceIn(0, h),
+                (b.optInt(3) * w / 1000).coerceIn(0, w), (b.optInt(2) * h / 1000).coerceIn(0, h)
             )
-            // 상태 표시줄(시계, 배터리)은 건너뜁니다.
-            if (box.bottom < bitmap.height * 0.035f) null else Line(box, line.text)
-        }
-
-        val prepared = group(lines).mapNotNull { members ->
-            // 일본어의 후리가나(한자 옆 작은 글자)는 번역을 방해하므로 뺍니다.
-            val largest = members.maxOf { it.glyph }
-            val main = if (lang == "ja") members.filter { it.glyph >= largest * 0.55f } else members
-            val vertical = lang == "ja" && main.count { it.vertical } * 2 > main.size
-            val source = join(main, vertical)
-            if (!isSource(source)) return@mapNotNull null
-            val box = Rect(main[0].box)
-            main.forEach { box.union(it.box) }
-            val glyph = main.map { it.glyph }.sorted()[main.size / 2]
-            source to Bubble(box, "", glyph, vertical, backgroundOf(bitmap, box))
-        }
-
-        // 여러 말풍선을 동시에 번역하고, 한 번 번역한 문장은 다시 쓰지 않고 저장해 둡니다.
-        return coroutineScope {
-            prepared.map { (source, bubble) ->
-                async {
-                    val text = cache[source]
-                        ?: translator.translate(source).await().also { cache[source] = it }
-                    bubble.copy(text = text)
-                }
-            }.awaitAll()
+            if (ko.isEmpty() || box.isEmpty) return@mapNotNull null
+            val glyph = (item.optDouble("size", 18.0) * h / 1000).toInt().coerceIn(12, h / 15)
+            Bubble(box, ko, glyph, item.optBoolean("vertical"), backgroundOf(bitmap, box))
         }
     }
 
-    // 가까이 있고 크기가 비슷한 줄을 한 말풍선으로 묶어 문장이 끊기지 않게 합니다.
-    private fun group(lines: List<Line>): List<List<Line>> {
-        val groups = mutableListOf<MutableList<Line>>()
-        for (line in lines) {
-            val near = groups.filter { g -> g.any { close(it, line) } }
-            val merged = mutableListOf(line)
-            near.forEach { merged.addAll(it) }
-            groups.removeAll { g -> near.any { it === g } }
-            groups.add(merged)
-        }
-        return groups
-    }
-
-    private fun close(a: Line, b: Line): Boolean {
-        val small = minOf(a.glyph, b.glyph)
-        val large = maxOf(a.glyph, b.glyph)
-        val gap = (large * 0.6f).toInt()
-        val grown = Rect(a.box).apply { inset(-gap, -gap) }
-        // 후리가나는 크기가 작아도 바로 옆에 있으면 함께 묶습니다.
-        return Rect.intersects(grown, b.box) && small >= large * 0.3f
-    }
-
-    // 세로쓰기는 오른쪽 줄부터, 가로쓰기는 위에서부터 이어 붙입니다.
-    private fun join(lines: List<Line>, vertical: Boolean): String {
-        val ordered = if (vertical) lines.sortedByDescending { it.box.centerX() }
-        else lines.sortedBy { it.box.top }
-        if (lang == "ja") return ordered.joinToString("") { it.text }
-        val joined = ordered.joinToString("\n") { it.text }.replace("-\n", "").replace("\n", " ")
-        // 전부 대문자인 만화 글씨는 소문자 문장으로 바꿔야 번역이 잘 됩니다.
-        return joined.lowercase()
-            .replace(Regex("(^|[.!?]\\s+)([a-z])")) { it.groupValues[1] + it.groupValues[2].uppercase() }
-            .replace(Regex("\\bi\\b"), "I")
-    }
-
-    private fun isSource(s: String) =
-        if (lang == "ja") s.any { it in '\u3040'..'\u30ff' || it in '\u4e00'..'\u9fff' }
-        else s.count { it in 'a'..'z' || it in 'A'..'Z' } >= 2
-
-    // 글자 영역 테두리에서 가장 밝기가 중간인 색을 바탕색으로 사용합니다.
+    // 글자 영역 테두리에서 밝기가 중간인 색을 바탕색으로 사용합니다.
     private fun backgroundOf(bitmap: Bitmap, box: Rect): Int {
         val colors = mutableListOf<Int>()
         val pad = 4
@@ -137,10 +102,5 @@ class MangaTranslator(private val lang: String) {
         }
         colors.sortBy { Color.luminance(it) }
         return colors[colors.size / 2]
-    }
-
-    fun close() {
-        recognizer.close()
-        translator.close()
     }
 }
