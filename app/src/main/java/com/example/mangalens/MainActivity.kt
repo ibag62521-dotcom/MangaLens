@@ -2,6 +2,10 @@ package com.example.mangalens
 
 import android.Manifest
 import android.app.Activity
+import android.app.DownloadManager
+import android.os.Handler
+import android.os.Looper
+import java.io.File
 import android.content.Intent
 import android.graphics.Typeface
 import android.media.projection.MediaProjectionManager
@@ -33,6 +37,100 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         render()
+        ui.post(poller)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        ui.removeCallbacks(poller)
+    }
+
+    // ---- 오프라인 모델(Gemma 4 E2B, 약 2.6GB, Apache-2.0) 내려받기 ----
+    private val ui = Handler(Looper.getMainLooper())
+    private var modelStatus: TextView? = null
+    private val modelName = "gemma-4-E2B-it.litertlm"
+    private val modelUrl = "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm"
+    private val downloads by lazy { getSystemService(DownloadManager::class.java) }
+    private val poller = object : Runnable {
+        override fun run() {
+            val before = modelReady()
+            refreshModel()
+            if (!before && modelReady()) render()
+            if (downloadState() != null) ui.postDelayed(this, 1000)
+        }
+    }
+
+    private fun modelFile() = File(getExternalFilesDir(null), modelName)
+    private fun modelReady() = modelFile().let { it.exists() && it.length() > 2_400_000_000L } && downloadState() == null
+
+    // 내려받는 중이면 (상태, 받은 바이트, 전체 바이트), 아니면 null
+    private fun downloadState(): Triple<Int, Long, Long>? {
+        val id = prefs.getLong("dl", -1L)
+        if (id < 0) return null
+        downloads.query(DownloadManager.Query().setFilterById(id))?.use { c ->
+            if (!c.moveToFirst()) return null
+            val status = c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
+            val done = c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR))
+            val total = c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES))
+            return when (status) {
+                DownloadManager.STATUS_SUCCESSFUL -> { prefs.edit().remove("dl").apply(); null }
+                DownloadManager.STATUS_FAILED -> Triple(status, done, total)
+                else -> Triple(status, done, total)
+            }
+        }
+        return null
+    }
+
+    private fun refreshModel() {
+        val view = modelStatus ?: return
+        val state = downloadState()
+        view.text = when {
+            state != null && state.first == DownloadManager.STATUS_FAILED -> "내려받기에 실패했어요. 취소 후 다시 시도해 주세요."
+            state != null -> {
+                val pct = if (state.third > 0) (state.second * 100 / state.third).toInt() else 0
+                val paused = if (state.first == DownloadManager.STATUS_PAUSED || state.first == DownloadManager.STATUS_PENDING)
+                    " · 대기 중(Wi-Fi 확인)" else ""
+                "내려받는 중 $pct% (${state.second / 1_000_000}MB / ${state.third / 1_000_000}MB)$paused"
+            }
+            modelReady() -> "준비 완료 (${modelFile().length() / 1_000_000}MB)"
+            else -> "모델이 없어요. 약 2.6GB를 받아야 해요."
+        }
+    }
+
+    private fun modelCard(): LinearLayout {
+        val card = card()
+        card.addView(label("오프라인 번역 모델", 17f, p.text, true))
+        card.addSpaced(label("Gemma 4 E2B · Google · Apache-2.0 라이선스\n저장 공간 약 2.6GB, 램 8GB 이상 권장", 13f, p.sub), 4)
+        val status = label("", 15f, p.text)
+        modelStatus = status
+        card.addSpaced(status, 10)
+        val downloading = downloadState() != null
+        val text = when {
+            downloading -> "내려받기 취소"
+            modelReady() -> "모델 삭제"
+            else -> "모델 받기 (Wi-Fi 권장)"
+        }
+        card.addSpaced(button(text, if (modelReady() || downloading) p.track else p.blue, if (modelReady() || downloading) p.red else -1) {
+            val id = prefs.getLong("dl", -1L)
+            if (downloading) {
+                downloads.remove(id)
+                prefs.edit().remove("dl").apply()
+                modelFile().delete()
+            } else if (modelReady()) {
+                modelFile().delete()
+            } else {
+                modelFile().delete()
+                val request = DownloadManager.Request(Uri.parse(modelUrl))
+                    .setTitle("망가렌즈 오프라인 모델")
+                    .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE)
+                    .setDestinationInExternalFilesDir(this, null, modelName)
+                prefs.edit().putLong("dl", downloads.enqueue(request)).apply()
+            }
+            render()
+            ui.post(poller)
+        }, 12)
+        refreshModel()
+        return card
     }
 
     private fun label(s: String, size: Float, color: Int, bold: Boolean = false) = TextView(this).apply {
@@ -71,8 +169,9 @@ class MainActivity : Activity() {
         root.addSpaced(label("원본 언어", 13f, p.sub), 28)
         root.addSpaced(segmentRow("lang", "ja", listOf("ja" to "일본어", "en" to "영어")), 8)
         root.addSpaced(label("번역 모드", 13f, p.sub), 20)
-        root.addSpaced(segmentRow("mode", "fast", listOf("fast" to "빠름", "quality" to "정확")), 8)
-        root.addSpaced(label("정확 모드는 성능이 좋은 모델부터 쓰지만 하루 사용 횟수가 적어 금방 빠른 모델로 넘어가요.", 13f, p.sub), 6)
+        root.addSpaced(segmentRow("mode", "fast", listOf("fast" to "빠름", "quality" to "정확", "offline" to "오프라인")), 8)
+        root.addSpaced(label("정확: 성능 좋은 모델부터 쓰지만 하루 사용 횟수가 적어 금방 빠른 모델로 넘어가요.\n오프라인: 인터넷·API 키 없이 기기 안에서만 번역해요. 품질은 Gemini보다 낮을 수 있고 첫 실행이 느려요.", 13f, p.sub), 6)
+        root.addSpaced(modelCard(), 16)
 
         root.addSpaced(label("Gemini API 키", 13f, p.sub), 24)
         val input = EditText(this).apply {
@@ -138,7 +237,11 @@ class MainActivity : Activity() {
     }
 
     private fun start() {
-        if (prefs.getString("key", "").isNullOrBlank()) {
+        if (prefs.getString("mode", "fast") == "offline" && !modelReady()) {
+            Toast.makeText(this, "오프라인 모델을 먼저 받아 주세요", Toast.LENGTH_LONG).show()
+            return
+        }
+        if (prefs.getString("mode", "fast") != "offline" && prefs.getString("key", "").isNullOrBlank()) {
             Toast.makeText(this, "Gemini API 키를 먼저 입력해 주세요", Toast.LENGTH_LONG).show()
             return
         }
@@ -161,6 +264,7 @@ class MainActivity : Activity() {
                 .putExtra("lang", prefs.getString("lang", "ja"))
                 .putExtra("key", prefs.getString("key", ""))
                 .putExtra("mode", prefs.getString("mode", "fast"))
+                .putExtra("model", if (modelReady()) modelFile().path else null as String?)
         )
         moveTaskToBack(true)
     }

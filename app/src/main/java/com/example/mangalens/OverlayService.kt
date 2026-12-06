@@ -48,6 +48,8 @@ class OverlayService : Service() {
     private var projection: MediaProjection? = null
     private var display: VirtualDisplay? = null
     private var translator: MangaTranslator? = null
+    private var offline: OfflineTranslator? = null
+    private var mode = "fast"
     private var button: TextView? = null
     private val bubbleViews = mutableListOf<View>()
     private val bubbleRects = mutableListOf<Rect>()
@@ -86,10 +88,25 @@ class OverlayService : Service() {
             "mangalens", bounds.width(), bounds.height(), resources.configuration.densityDpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, null, null, handler
         )
-        translator = MangaTranslator(
-            intent.getStringExtra("lang") ?: "ja", intent.getStringExtra("key").orEmpty(),
-            intent.getStringExtra("mode") ?: "fast"
-        )
+        val lang = intent.getStringExtra("lang") ?: "ja"
+        mode = intent.getStringExtra("mode") ?: "fast"
+        translator = MangaTranslator(lang, intent.getStringExtra("key").orEmpty(), mode)
+        intent.getStringExtra("model")?.takeIf { java.io.File(it).exists() }?.let { path ->
+            val local = OfflineTranslator(this, lang, path)
+            offline = local
+            // 오프라인 모드는 시작할 때 모델을 미리 올려 둡니다. (몇 초~수십 초 걸릴 수 있어요)
+            if (mode == "offline") scope.launch {
+                toast("오프라인 모델을 불러오는 중이에요…")
+                try {
+                    local.warmUp()
+                    toast("오프라인 모델 준비 완료")
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    toast("오프라인 모델을 불러오지 못했어요: ${e.javaClass.simpleName} ${e.message}")
+                }
+            }
+        }
         attachReader()
         addButton()
         startLoop()
@@ -201,7 +218,8 @@ class OverlayService : Service() {
                 try {
                     val started = SystemClock.elapsedRealtime()
                     var count = 0
-                    engine.translate(shot, cropRect(shot)) { bubble ->
+                    val crop = cropRect(shot)
+                    val sink: suspend (Bubble) -> Unit = { bubble ->
                         count++
                         // 번역하는 사이 화면이 넘어갔다면 중단합니다.
                         val latest = frame
@@ -212,9 +230,28 @@ class OverlayService : Service() {
                             toast("표시 오류: ${e.javaClass.simpleName} ${e.message}")
                         }
                     }
+                    val local = offline
+                    var label = ""
+                    if (local != null && (mode == "offline" || engine.nextAvailable() > SystemClock.elapsedRealtime())) {
+                        label = "오프라인(Gemma 4)"
+                        local.translate(shot, crop, sink)
+                    } else {
+                        try {
+                            engine.translate(shot, crop, sink)
+                            label = engine.lastModel
+                        } catch (e: ApiException) {
+                            if (e.code == 429 && local != null) {
+                                toast("무료 한도를 다 써서 오프라인 번역으로 바꿉니다")
+                                clearOverlay()
+                                count = 0
+                                label = "오프라인(Gemma 4)"
+                                local.translate(shot, crop, sink)
+                            } else throw e
+                        }
+                    }
                     done = now
                     staleCount = 0
-                    toast("${engine.lastModel} · 말풍선 ${count}개 · ${(SystemClock.elapsedRealtime() - started) / 100 / 10.0}초")
+                    toast("$label · 말풍선 ${count}개 · ${(SystemClock.elapsedRealtime() - started) / 100 / 10.0}초")
                 } catch (e: Stale) {
                     staleCount++
                     if (staleCount >= 2) toast("화면이 계속 바뀌는 것으로 보여 변화 감지를 잠시 끕니다")
@@ -425,6 +462,7 @@ class OverlayService : Service() {
         projection?.stop()
         projection = null
         reader?.close()
+        offline?.close()
         super.onDestroy()
     }
 }
