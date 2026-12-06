@@ -44,16 +44,16 @@ private val CANDIDATES = listOf(
 )
 
 private val LIGHT_ORDER = listOf(
-    "gemini:gemini-3.5-flash-lite", "gemini:gemini-3.1-flash-lite", "groq:qwen/qwen3.8-27b",
-    "mistral:mistral-small-latest", "github:openai/gpt-4o-mini", "openrouter:openrouter/free",
-    "groq:meta-llama/llama-4-scout-17b-16e-instruct", "gemini:gemini-3.6-flash", "gemini:gemini-3.8-flash",
-    "gemini:gemini-3-flash-preview", "github:openai/gpt-4o", "openrouter:qwen/qwen2.5-vl-72b-instruct:free"
+    "gemini:gemini-3.5-flash-lite", "gemini:gemini-3.1-flash-lite", "gemini:gemini-3.6-flash", "gemini:gemini-3.8-flash",
+    "gemini:gemini-3-flash-preview", "github:openai/gpt-4o", "groq:qwen/qwen3.8-27b", "mistral:mistral-small-latest",
+    "github:openai/gpt-4o-mini", "groq:meta-llama/llama-4-scout-17b-16e-instruct",
+    "openrouter:qwen/qwen2.5-vl-72b-instruct:free", "openrouter:openrouter/free"
 )
 private val STRONG_ORDER = listOf(
     "gemini:gemini-3.8-flash", "gemini:gemini-3.6-flash", "github:openai/gpt-4o", "groq:qwen/qwen3.8-27b",
     "mistral:mistral-small-latest", "gemini:gemini-3-flash-preview", "gemini:gemini-3.5-flash-lite",
-    "gemini:gemini-3.1-flash-lite", "openrouter:openrouter/free", "groq:meta-llama/llama-4-scout-17b-16e-instruct",
-    "github:openai/gpt-4o-mini", "openrouter:qwen/qwen2.5-vl-72b-instruct:free"
+    "gemini:gemini-3.1-flash-lite", "github:openai/gpt-4o-mini", "groq:meta-llama/llama-4-scout-17b-16e-instruct",
+    "openrouter:qwen/qwen2.5-vl-72b-instruct:free", "openrouter:openrouter/free"
 )
 
 private val PROVIDER_NAMES = mapOf(
@@ -69,7 +69,7 @@ private fun endpoint(provider: String) = when (provider) {
 }
 
 // 스트리밍으로 조금씩 도착하는 JSON 배열에서, 완성된 객체를 하나씩 꺼냅니다.
-private class ObjectExtractor {
+class ObjectExtractor {
     private var depth = 0
     private var inString = false
     private var escaped = false
@@ -390,7 +390,7 @@ class MangaTranslator {
         c: Candidate, bitmap: Bitmap, crop: Rect, items: List<OcrItem>, onBubble: suspend (Bubble) -> Unit
     ) = withContext(Dispatchers.IO) {
         val image = encode(bitmap, crop)
-        val prompt = translationPrompt(lang, items, glossary, recent.toList(), hasImage = true)
+        val prompt = checkedPrompt(lang, items, glossary, recent.toList())
         val content = JSONArray()
             .put(JSONObject().put("type", "text").put("text", prompt))
             .put(JSONObject().put("type", "image_url")
@@ -398,7 +398,7 @@ class MangaTranslator {
         val body = JSONObject()
             .put("model", c.model)
             .put("stream", true)
-            .put("temperature", 0.2)
+            .put("temperature", 0.0)
             .put("max_tokens", 1500)
             .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", content)))
 
@@ -416,10 +416,10 @@ class MangaTranslator {
                 val error = http.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
                 throw ApiException(http.responseCode, errorMessage(error))
             }
-            val extractor = StringArrayExtractor()
+            val extractor = ObjectExtractor()
             val raw = StringBuilder()
-            var index = 0
             var received = 0
+            val shown = HashSet<Int>()
             val reader = http.inputStream.bufferedReader()
             while (true) {
                 val line = reader.readLine() ?: break
@@ -431,12 +431,14 @@ class MangaTranslator {
                 }.getOrNull().orEmpty()
                 if (delta.isEmpty()) continue
                 if (raw.length < 3000) raw.append(delta)
-                for (ko in extractor.feed(delta)) {
+                for (obj in extractor.feed(delta)) {
                     received++
-                    val text = ko.trim()
-                    val item = items.getOrNull(index)
-                    index++
-                    if (text.isEmpty() || item == null) continue
+                    val o = runCatching { JSONObject(obj) }.getOrNull() ?: continue
+                    val text = o.optString("t").trim()
+                    val item = items.getOrNull(o.optInt("i", 0) - 1)
+                    // 번호가 없거나 겹치면, 번역에 일본어가 남아 있으면 건너뜁니다. (원문이 그대로 보이는 편이 오번역보다 낫습니다)
+                    if (text.isEmpty() || item == null || !shown.add(o.optInt("i")) ||
+                        (lang == "ja" && hasSourceScript(text))) continue
                     remember(text)
                     withContext(Dispatchers.Main) {
                         onBubble(Bubble(item.box, text, item.glyph, item.vertical, item.background))
