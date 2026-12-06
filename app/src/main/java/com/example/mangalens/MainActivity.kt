@@ -176,6 +176,27 @@ class MainActivity : Activity() {
         root.addSpaced(label("번역 모드", 13f, p.sub), 20)
         root.addSpaced(segmentRow("mode", "fast", listOf("fast" to "빠름", "quality" to "정확", "offline" to "오프라인")), 8)
         root.addSpaced(label("정확: 성능 좋은 모델부터 쓰지만 하루 사용 횟수가 적어 금방 빠른 모델로 넘어가요.\n오프라인: 인터넷·API 키 없이 기기 안에서만 번역해요. 품질은 Gemini보다 낮을 수 있고 첫 실행이 느려요.", 13f, p.sub), 6)
+        root.addSpaced(label("이름 사전 (선택)", 13f, p.sub), 24)
+        val glossary = EditText(this).apply {
+            hint = "한 줄에 하나씩\n昴=스바루\n凛太郎=린타로"
+            setText(prefs.getString("glossary", ""))
+            minLines = 3
+            gravity = Gravity.TOP
+            textSize = 14f
+            setTextColor(p.text)
+            setHintTextColor(p.sub)
+            background = rounded(p.card, 12)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    prefs.edit().putString("glossary", s.toString().trim()).apply()
+                }
+            })
+        }
+        root.addSpaced(glossary, 8)
+        root.addSpaced(label("인물 이름과 용어를 적어 두면 어느 페이지에서나 같은 한글 이름으로 번역해요.", 13f, p.sub), 6)
         root.addSpaced(modelCard(), 16)
 
         root.addSpaced(label("Gemini API 키", 13f, p.sub), 24)
@@ -269,6 +290,7 @@ class MainActivity : Activity() {
                 .putExtra("lang", prefs.getString("lang", "ja"))
                 .putExtra("key", prefs.getString("key", ""))
                 .putExtra("mode", prefs.getString("mode", "fast"))
+                .putExtra("glossary", prefs.getString("glossary", ""))
                 .putExtra("model", if (modelReady()) modelFile().path else null as String?)
         )
         moveTaskToBack(true)

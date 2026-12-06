@@ -23,32 +23,90 @@ private data class OcrLine(val box: Rect, val text: String) {
     val glyph get() = minOf(box.width(), box.height())
 }
 
-private class Prepared(val source: String, val box: Rect, val glyph: Int, val vertical: Boolean, val background: Int)
+private class Prepared(
+    val source: String,
+    val furigana: String,
+    val box: Rect,
+    val glyph: Int,
+    val vertical: Boolean,
+    val background: Int
+)
+
+// 스트리밍으로 도착하는 JSON 문자열 배열에서, 완성된 문자열을 하나씩 꺼냅니다.
+private class StringArrayExtractor {
+    private var started = false
+    private var inString = false
+    private var escaped = false
+    private val current = StringBuilder()
+
+    fun feed(text: String): List<String> {
+        val out = mutableListOf<String>()
+        for (c in text) {
+            if (!started) {
+                if (c == '[') started = true
+                continue
+            }
+            if (!inString) {
+                if (c == '"') { inString = true; current.setLength(0) }
+                continue
+            }
+            if (escaped) { current.append('\\').append(c); escaped = false; continue }
+            when (c) {
+                '\\' -> escaped = true
+                '"' -> {
+                    inString = false
+                    val raw = current.toString()
+                    out.add(runCatching { JSONArray("[\"$raw\"]").getString(0) }.getOrDefault(raw))
+                }
+                else -> current.append(c)
+            }
+        }
+        return out
+    }
+}
 
 /**
  * 인터넷 없이 기기 안에서만 번역합니다.
- * 글자 인식은 ML Kit(오프라인), 번역은 Gemma 4 E2B(LiteRT-LM)를 씁니다.
+ * 글자 인식은 ML Kit(오프라인), 번역은 Gemma 4(LiteRT-LM)를 씁니다.
  */
 class OfflineTranslator(
     private val context: Context,
     private val lang: String,
-    private val modelPath: String
+    private val modelPath: String,
+    private val glossary: String
 ) {
     private val recognizer =
         if (lang == "ja") TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
         else TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     private var llm: Engine? = null
     private val recent = ArrayDeque<String>()
+    private val prefs = context.getSharedPreferences("offline", Context.MODE_PRIVATE)
 
     /** 모델을 미리 메모리에 올려 첫 번역을 빠르게 합니다. */
     suspend fun warmUp() { loadEngine() }
 
+    // GPU가 훨씬 빠르지만 일부 기기에서 죽을 수 있어요. 시작 전에 표시를 남기고, 표시가 남은 채 앱이 죽었다면 다음부터 CPU만 씁니다.
     private suspend fun loadEngine(): Engine = withContext(Dispatchers.IO) {
-        llm ?: Engine(
-            EngineConfig(modelPath = modelPath, backend = Backend.CPU(), cacheDir = context.cacheDir.path)
-        ).also {
-            it.initialize()
-            llm = it
+        llm ?: run {
+            if (prefs.getBoolean("gpu_pending", false)) {
+                prefs.edit().putBoolean("gpu", false).remove("gpu_pending").commit()
+            }
+            var engine: Engine? = null
+            if (prefs.getBoolean("gpu", true)) {
+                prefs.edit().putBoolean("gpu_pending", true).commit()
+                engine = try {
+                    Engine(EngineConfig(modelPath = modelPath, backend = Backend.GPU(), cacheDir = context.cacheDir.path))
+                        .also { it.initialize() }
+                } catch (e: Throwable) {
+                    prefs.edit().putBoolean("gpu", false).remove("gpu_pending").commit()
+                    null
+                }
+            }
+            val ready = engine ?: Engine(
+                EngineConfig(modelPath = modelPath, backend = Backend.CPU(), cacheDir = context.cacheDir.path)
+            ).also { it.initialize() }
+            llm = ready
+            ready
         }
     }
 
@@ -64,90 +122,79 @@ class OfflineTranslator(
             OcrLine(Rect(b).apply { offset(crop.left, crop.top) }, line.text)
         }
         val items = group(lines).mapNotNull { members ->
-            // 일본어의 후리가나(한자 옆 작은 글자)는 번역을 방해하므로 뺍니다.
+            // 후리가나(한자 옆 작은 글자)는 본문에서 빼고, 이름 읽는 법 힌트로만 씁니다.
             val largest = members.maxOf { it.glyph }
-            val main = if (lang == "ja") members.filter { it.glyph >= largest * 0.55f } else members
+            val small = if (lang == "ja") members.filter { it.glyph < largest * 0.55f } else emptyList()
+            val main = members - small.toSet()
             val vertical = lang == "ja" && main.count { it.vertical } * 2 > main.size
             val source = join(main, vertical)
             if (!isSource(source)) return@mapNotNull null
-            val box = Rect(main[0].box)
-            main.forEach { box.union(it.box) }
+            val furigana = join(small.filter { l -> l.text.all { it in '぀'..'ヿ' || it == 'ー' } }, vertical)
             val glyph = main.map { it.glyph }.sorted()[main.size / 2]
-            Prepared(source, box, glyph, vertical, backgroundOf(bitmap, box))
+            // 후리가나까지 포함한 글자 영역 전체를 덮어야 원문이 삐져나오지 않습니다.
+            val box = Rect(members[0].box)
+            members.forEach { box.union(it.box) }
+            val pad = (glyph * 0.3f).toInt()
+            box.inset(-pad, -pad)
+            box.intersect(0, 0, bitmap.width, bitmap.height)
+            Prepared(source, furigana, box, glyph, vertical, backgroundOf(bitmap, box))
         }.sortedWith(compareBy({ it.box.top / 200 }, { -it.box.right })) // 위에서 아래, 오른쪽에서 왼쪽
         if (items.isEmpty()) return
 
-        val korean = translateAll(items.map { it.source })
-        for ((i, item) in items.withIndex()) {
-            val ko = korean.getOrNull(i)?.trim().orEmpty()
-            if (ko.isEmpty()) continue
+        // 번역이 한 줄씩 완성될 때마다 바로 화면에 올립니다.
+        translateAll(items) { i, ko ->
+            val item = items.getOrNull(i) ?: return@translateAll
             withContext(Dispatchers.Main) {
                 onBubble(Bubble(item.box, ko, item.glyph, item.vertical, item.background))
             }
         }
     }
 
-    private suspend fun translateAll(sources: List<String>): List<String> = withContext(Dispatchers.IO) {
-        val engine = loadEngine()
-        val source = if (lang == "ja") "Japanese" else "English"
-        val context = if (recent.isEmpty()) "" else
-            "Earlier lines from this story (keep names and speech style consistent):\n" +
-                recent.joinToString("\n") { "- $it" } + "\n\n"
-        val prompt = "You are an expert $source-to-Korean manga localizer working for an official Korean publisher.\n" +
-            "Below are numbered lines of dialogue from ONE manga page, read by OCR in reading order. " +
-            "The OCR may contain small mistakes (wrong characters, stray symbols); infer the intended words from the context.\n\n" +
-            "Rules:\n" +
-            "- Translate the meaning and the feeling, not word by word. Write what a native Korean would really say.\n" +
-            "- Use natural colloquial Korean. Pick 반말 or 존댓말 from the situation and keep it consistent for the same speaker.\n" +
-            "- Keep correct Korean word spacing (띄어쓰기). Keep \"…\", \"!\" and \"?\" where the original has them.\n" +
-            "- Keep every line short enough for a speech bubble. No explanations, no notes, no romanization.\n" +
-            "- Output ONLY a JSON array of exactly ${sources.size} Korean strings, in the same order as the lines.\n\n" +
-            "Examples:\n" +
-            "1. まさかもう… => \"설마 벌써…\"\n" +
-            "2. 早く着きすぎたな… => \"너무 일찍 왔네…\"\n" +
-            "3. えっ… => \"어…?\"\n" +
-            "4. とても嬉しかった => \"정말 기뻤어\"\n" +
-            "5. ありがとう => \"고마워\"\n\n" +
-            context +
-            "Lines:\n" +
-            sources.mapIndexed { i, s -> "${i + 1}. $s" }.joinToString("\n")
-        val reply = engine
-            .createConversation(ConversationConfig(samplerConfig = SamplerConfig(topK = 10, topP = 0.95, temperature = 0.2)))
-            .use { it.sendMessage(prompt).toString() }
-
-        val start = Regex("\\[\\s*\"").find(reply)?.range?.first
-            ?: throw EmptyResult("오프라인 번역 결과를 읽지 못했어요: ${reply.take(80)}")
-        val end = matchingBracket(reply, start)
-        if (end < 0) throw EmptyResult("오프라인 번역 결과가 잘렸어요: ${reply.take(80)}")
-        val array = JSONArray(reply.substring(start, end + 1))
-        val result = List(sources.size) { array.optString(it).trim() }
-        result.filter { it.isNotEmpty() }.forEach {
-            recent.addLast(it)
-            if (recent.size > 6) recent.removeFirst()
-        }
-        result
-    }
-
-    private fun matchingBracket(s: String, start: Int): Int {
-        var depth = 0
-        var inString = false
-        var escaped = false
-        for (i in start until s.length) {
-            val c = s[i]
-            if (inString) {
-                when {
-                    escaped -> escaped = false
-                    c == '\\' -> escaped = true
-                    c == '"' -> inString = false
-                }
-            } else when (c) {
-                '"' -> inString = true
-                '[' -> depth++
-                ']' -> { depth--; if (depth == 0) return i }
+    private suspend fun translateAll(items: List<Prepared>, onEach: suspend (Int, String) -> Unit) =
+        withContext(Dispatchers.IO) {
+            val engine = loadEngine()
+            val source = if (lang == "ja") "Japanese" else "English"
+            val glossaryText = if (glossary.isBlank()) "" else
+                "Glossary (use EXACTLY these Korean names and terms):\n$glossary\n\n"
+            val context = if (recent.isEmpty()) "" else
+                "Earlier lines (keep names and speech style consistent):\n" + recent.joinToString("\n") { "- $it" } + "\n\n"
+            val lines = items.mapIndexed { i, item ->
+                val hint = if (item.furigana.isBlank()) "" else "   [furigana: ${item.furigana}]"
+                "${i + 1}. ${item.source}$hint"
             }
+            val prompt = "You are an expert $source-to-Korean manga localizer for an official Korean publisher.\n" +
+                "Below are numbered lines from ONE manga page, read by OCR in reading order. The OCR can contain small mistakes; " +
+                "infer the intended words from context. [furigana] is the reading of kanji in that line - use it to read " +
+                "personal names correctly, and write names the way Korean official releases do (e.g. 昴 [すばる] => 스바루).\n\n" +
+                "Rules:\n" +
+                "- Translate the meaning and feeling, not word by word, in natural colloquial Korean. Keep 반말/존댓말 consistent per speaker.\n" +
+                "- Correct Korean word spacing (띄어쓰기). Keep \"…\", \"!\" and \"?\". Short enough for a speech bubble. No notes.\n" +
+                "- Output ONLY a JSON array of exactly ${items.size} Korean strings in the same order.\n\n" +
+                "Examples: まさかもう… => \"설마 벌써…\" / 早く着きすぎたな… => \"너무 일찍 왔네…\" / えっ… => \"어…?\"\n\n" +
+                glossaryText + context + "Lines:\n" + lines.joinToString("\n")
+
+            val extractor = StringArrayExtractor()
+            var index = 0
+            var received = 0
+            engine
+                .createConversation(ConversationConfig(samplerConfig = SamplerConfig(topK = 10, topP = 0.95, temperature = 0.2)))
+                .use { conversation ->
+                    conversation.sendMessageAsync(prompt).collect { chunk ->
+                        for (ko in extractor.feed(chunk.toString())) {
+                            received++
+                            val text = ko.trim()
+                            if (text.isNotEmpty()) {
+                                recent.addLast(text)
+                                if (recent.size > 4) recent.removeFirst()
+                                onEach(index, text)
+                            }
+                            index++
+                        }
+                    }
+                }
+            prefs.edit().remove("gpu_pending").apply() // 한 번 끝까지 돌았으니 이 기기에서 GPU가 안전합니다.
+            if (received == 0) throw EmptyResult("오프라인 번역 결과를 읽지 못했어요")
         }
-        return -1
-    }
 
     // 가까이 있고 크기가 비슷한 줄을 한 말풍선으로 묶어 문장이 끊기지 않게 합니다.
     private fun group(lines: List<OcrLine>): List<List<OcrLine>> {
@@ -167,6 +214,7 @@ class OfflineTranslator(
         val large = maxOf(a.glyph, b.glyph)
         val gap = (large * 0.6f).toInt()
         val grown = Rect(a.box).apply { inset(-gap, -gap) }
+        // 후리가나는 크기가 작아도 바로 옆에 있으면 함께 묶습니다.
         return Rect.intersects(grown, b.box) && small >= large * 0.3f
     }
 
@@ -175,7 +223,6 @@ class OfflineTranslator(
         val ordered = if (vertical) lines.sortedByDescending { it.box.centerX() } else lines.sortedBy { it.box.top }
         if (lang == "ja") return ordered.joinToString("") { it.text }
         val joined = ordered.joinToString("\n") { it.text }.replace("-\n", "").replace("\n", " ")
-        // 전부 대문자인 만화 글씨는 소문자 문장으로 바꿔야 번역이 잘 됩니다.
         return joined.lowercase()
             .replace(Regex("(^|[.!?]\\s+)([a-z])")) { it.groupValues[1] + it.groupValues[2].uppercase() }
             .replace(Regex("\\bi\\b"), "I")

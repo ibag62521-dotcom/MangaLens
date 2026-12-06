@@ -90,9 +90,10 @@ class OverlayService : Service() {
         )
         val lang = intent.getStringExtra("lang") ?: "ja"
         mode = intent.getStringExtra("mode") ?: "fast"
-        translator = MangaTranslator(lang, intent.getStringExtra("key").orEmpty(), mode)
+        val glossary = intent.getStringExtra("glossary").orEmpty()
+        translator = MangaTranslator(lang, intent.getStringExtra("key").orEmpty(), mode, glossary)
         intent.getStringExtra("model")?.takeIf { java.io.File(it).exists() }?.let { path ->
-            val local = OfflineTranslator(this, lang, path)
+            val local = OfflineTranslator(this, lang, path, glossary)
             offline = local
             // 오프라인 모드는 시작할 때 모델을 미리 올려 둡니다. (몇 초~수십 초 걸릴 수 있어요)
             if (mode == "offline") scope.launch {

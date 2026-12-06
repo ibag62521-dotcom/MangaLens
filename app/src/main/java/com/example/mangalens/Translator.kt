@@ -59,7 +59,7 @@ private class ObjectExtractor {
     }
 }
 
-class MangaTranslator(private val lang: String, private val key: String, mode: String) {
+class MangaTranslator(private val lang: String, private val key: String, mode: String, private val glossary: String = "") {
 
     private val models = if (mode == "quality") QUALITY else FAST
     private val blockedUntil = HashMap<String, Long>()
@@ -133,6 +133,8 @@ class MangaTranslator(private val lang: String, private val key: String, mode: S
         val context = if (recent.isEmpty()) "" else
             "\nEarlier lines from this story (keep names, terms and speech style consistent):\n" +
                 recent.joinToString("\n") { "- $it" }
+        val names = if (glossary.isBlank()) "" else
+            "\nGlossary - always use EXACTLY these Korean names and terms:\n$glossary\n"
         return """
             You are a professional manga localizer. Translate this $source manga page (a phone screenshot) into Korean,
             in the natural style of official Korean manga releases.
@@ -152,8 +154,10 @@ class MangaTranslator(private val lang: String, private val key: String, mode: S
             - Always use correct Korean word spacing (띄어쓰기), including in vertical bubbles. Never run words together.
             - Output the items in reading order as you scan the page: top to bottom, and right to left within the same row.
               Start writing the first bubble as soon as you find it.
+            - Use furigana to read kanji names correctly. Write each personal name the way official Korean releases do
+              (e.g. 昴 with すばる => 스바루) and keep it identical on every page.
             - Do not invent text. Do not output the same bubble twice.
-            $context
+            $names$context
 
             Output only a JSON array. Each item has exactly these keys:
             "b": [ymin,xmin,ymax,xmax] tightly around the original text of that bubble, normalized to 0-1000
