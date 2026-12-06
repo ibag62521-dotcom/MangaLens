@@ -153,7 +153,7 @@ class OverlayService : Service() {
             var stable = 0
             var nextRequest = 0L
             while (isActive) {
-                delay(350)
+                delay(250)
                 val shot = frame ?: continue
                 val now = signature(shot)
                 val moving = previous?.let { changed(it, now, shot.width, shot.height) } ?: true
@@ -170,7 +170,7 @@ class OverlayService : Service() {
                 // 화면이 멈췄고 새 내용일 때만, 무료 한도를 넘지 않는 간격으로 요청합니다.
                 if (stable < 2 || !fresh || SystemClock.elapsedRealtime() < nextRequest) continue
                 val engine = translator ?: continue
-                nextRequest = SystemClock.elapsedRealtime() + 4500
+                nextRequest = SystemClock.elapsedRealtime() + 3500
                 button?.text = "…"
                 try {
                     val bubbles = engine.translate(shot)
@@ -267,7 +267,8 @@ class OverlayService : Service() {
     // 말풍선마다 작은 창을 띄워, 나머지 부분에서는 만화를 그대로 넘길 수 있게 합니다.
     private fun show(bubbles: List<Bubble>) {
         clearOverlay()
-        bubbles.forEach { bubble ->
+        val screen = wm.maximumWindowMetrics.bounds
+        bubbles.sortedBy { it.box.top }.forEach { bubble ->
             val box = bubble.box
             // 세로쓰기 자리는 좁으므로 가로 글씨가 들어가도록 폭을 넓힙니다.
             val wanted = if (bubble.vertical) sqrt(box.width().toFloat() * box.height()).toInt() else 0
@@ -290,9 +291,14 @@ class OverlayService : Service() {
                 setTextSize(TypedValue.COMPLEX_UNIT_PX, size)
                 setOnClickListener { it.visibility = View.INVISIBLE } // 누르면 원문 보기
             }
+            val spot = place(
+                Rect(box.centerX() - width / 2, box.centerY() - height / 2,
+                    box.centerX() + width / 2, box.centerY() + height / 2),
+                screen.width(), screen.height()
+            )
             val lp = params(width, height).apply {
-                x = box.centerX() - width / 2
-                y = box.centerY() - height / 2
+                x = spot.left
+                y = spot.top
             }
             wm.addView(view, lp)
             bubbleViews.add(view)
@@ -304,6 +310,44 @@ class OverlayService : Service() {
             wm.removeView(it)
             wm.addView(it, lp)
         }
+    }
+
+    private fun overlapArea(a: Rect, b: Rect): Long {
+        val r = Rect(a)
+        return if (r.intersect(b)) r.width().toLong() * r.height() else 0L
+    }
+
+    // 이미 놓인 말풍선·버튼과 겹치지 않는 가장 가까운 자리를 찾습니다.
+    private fun place(want: Rect, sw: Int, sh: Int): Rect {
+        val gap = dp(3)
+        val others = bubbleRects.toList()
+        fun clamp(r: Rect): Rect {
+            val dx = (-r.left).coerceAtLeast(0) - (r.right - sw).coerceAtLeast(0)
+            val dy = (-r.top).coerceAtLeast(0) - (r.bottom - sh).coerceAtLeast(0)
+            return Rect(r).apply { offset(dx, dy) }
+        }
+        fun cost(r: Rect) = others.sumOf { overlapArea(r, it) }
+        var best = clamp(want)
+        var bestCost = cost(best)
+        if (bestCost == 0L) return best
+        val w = want.width()
+        val h = want.height()
+        val step = dp(12)
+        // 위·아래·좌·우로 조금씩 옮겨 보며 겹침이 가장 적은 자리를 고릅니다.
+        for (i in 1..30) {
+            val d = i * step
+            for ((dx, dy) in listOf(0 to d, 0 to -d, d to 0, -d to 0, d to d, -d to d, d to -d, -d to -d)) {
+                val r = clamp(Rect(want).apply { offset(dx, dy) })
+                val c = cost(r)
+                if (c < bestCost || (c == bestCost && c > 0 && abs(dx) + abs(dy) < abs(best.left - want.left) + abs(best.top - want.top))) {
+                    best = r; bestCost = c
+                }
+                if (c == 0L) return best
+            }
+            // 원문 위치에서 너무 멀어지면 그만두고 가장 나은 자리를 씁니다.
+            if (bestCost < w.toLong() * h / 10 && d > h) break
+        }
+        return best
     }
 
     // 원문 글자 크기에서 시작해 자리에 들어갈 때까지 줄입니다.

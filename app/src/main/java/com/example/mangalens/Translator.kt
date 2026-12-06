@@ -32,6 +32,7 @@ class MangaTranslator(private val lang: String, private val key: String) {
     // 모델별로 다시 쓸 수 있는 시각(ms)과 영구 제외 여부
     private val blockedUntil = HashMap<String, Long>()
     private val missing = HashSet<String>()
+    private val recent = ArrayDeque<String>()
     var lastModel = ""
         private set
 
@@ -74,17 +75,37 @@ class MangaTranslator(private val lang: String, private val key: String) {
     }
 
     private suspend fun request(model: String, bitmap: Bitmap): List<Bubble> = withContext(Dispatchers.IO) {
-        val jpeg = ByteArrayOutputStream().also { bitmap.compress(Bitmap.CompressFormat.JPEG, 85, it) }
+        // 긴 변 1280px로 줄여 전송·처리 시간을 줄입니다. 좌표는 0~1000 비율이라 영향 없습니다.
+        val ratio = 1280f / maxOf(bitmap.width, bitmap.height)
+        val sent = if (ratio < 1f) Bitmap.createScaledBitmap(
+            bitmap, (bitmap.width * ratio).toInt(), (bitmap.height * ratio).toInt(), true
+        ) else bitmap
+        val jpeg = ByteArrayOutputStream().also { sent.compress(Bitmap.CompressFormat.JPEG, 80, it) }
+        if (sent !== bitmap) sent.recycle()
         val source = if (lang == "ja") "Japanese" else "English"
+        val context = if (recent.isEmpty()) "" else
+            "\nEarlier lines from this story (keep names, speech style and terms consistent):\n" +
+                recent.joinToString("\n") { "- $it" }
         val prompt = """
-            This is a phone screenshot of a $source manga page.
-            Find every speech bubble, thought and narration box inside the manga artwork and translate it into natural, colloquial Korean.
-            Read the whole page first so that tone, speaker and context are consistent. Japanese vertical text reads right to left.
-            Merge all columns of one bubble into one item. Ignore furigana, browser or app UI, the status bar, Korean text,
-            small sound effects, and items that are only punctuation.
-            Return a JSON array. Each item: {"box_2d":[ymin,xmin,ymax,xmax] tightly around the original text, normalized to 0-1000,
-            "ko":"translation", "size": height of one original character normalized to 0-1000 of the image height,
-            "vertical": true or false}. Return [] if there is nothing to translate.
+            You are a professional manga localizer translating $source into Korean for a webtoon-style reading app.
+            The image is a phone screenshot of a $source manga page.
+            Translate every speech bubble, thought bubble and narration box that is part of the manga artwork.
+
+            Rules:
+            - Read the whole page first. Work out who speaks to whom (age, gender, closeness) and keep that speech level
+              (반말/존댓말) consistent. Write what a native Korean would actually say, not a word-by-word translation.
+            - Japanese vertical text reads top to bottom, columns from right to left. Merge all columns and lines of one bubble into one item.
+            - Ignore furigana (the tiny kana beside kanji), the status bar, browser or app menus, buttons, page numbers and Korean text.
+            - Translate sound effects only when they carry meaning; otherwise skip them. Keep "..." and "!" feelings natural.
+            - Keep each translation short enough to fit the bubble; use the same line length as the original where possible.
+            - Do not invent text and do not translate the same bubble twice.
+            $context
+
+            Return only a JSON array. Each item:
+            {"box_2d":[ymin,xmin,ymax,xmax] tightly around the original text of that bubble, normalized 0-1000,
+             "ko":"translation", "size": height of one original character normalized 0-1000 of the image height,
+             "vertical": true if the original text is vertical}
+            Return [] if there is nothing to translate.
         """.trimIndent()
 
         val parts = JSONArray()
@@ -126,7 +147,7 @@ class MangaTranslator(private val lang: String, private val key: String) {
         val items = JSONArray(text.substring(text.indexOf('['), text.lastIndexOf(']') + 1))
         val w = bitmap.width
         val h = bitmap.height
-        return (0 until items.length()).mapNotNull { i ->
+        val bubbles = (0 until items.length()).mapNotNull { i ->
             val item = items.optJSONObject(i) ?: return@mapNotNull null
             val b = item.optJSONArray("box_2d") ?: return@mapNotNull null
             val ko = item.optString("ko").trim()
@@ -138,6 +159,19 @@ class MangaTranslator(private val lang: String, private val key: String) {
             val glyph = (item.optDouble("size", 18.0) * h / 1000).toInt().coerceIn(12, h / 15)
             Bubble(box, ko, glyph, item.optBoolean("vertical"), backgroundOf(bitmap, box))
         }
+        // 같은 말풍선이 두 번 나오면 하나만 남깁니다.
+        val unique = mutableListOf<Bubble>()
+        for (bubble in bubbles) {
+            val dup = unique.any { other ->
+                val inter = Rect(other.box)
+                inter.intersect(bubble.box) &&
+                    inter.width().toLong() * inter.height() >
+                    0.5 * minOf(other.box.width().toLong() * other.box.height(), bubble.box.width().toLong() * bubble.box.height())
+            }
+            if (!dup) unique.add(bubble)
+        }
+        unique.forEach { recent.addLast(it.text); if (recent.size > 12) recent.removeFirst() }
+        return unique
     }
 
     // 글자 영역 테두리에서 밝기가 중간인 색을 바탕색으로 사용합니다.
