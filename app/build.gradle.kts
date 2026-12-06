@@ -1,10 +1,9 @@
 plugins {
     id("com.android.application")
-    id("org.jetbrains.kotlin.android")
 }
 android {
     namespace = "com.example.mangalens"
-    compileSdk = 35
+    compileSdk = 36
     defaultConfig {
         applicationId = "com.example.mangalens"
         minSdk = 30
@@ -16,9 +15,12 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    kotlinOptions {
-        jvmTarget = "17"
-        freeCompilerArgs += "-Xskip-metadata-version-check"
+}
+
+// AGP 9는 Kotlin을 내장하고 있어 별도 Kotlin 플러그인이 필요 없습니다.
+kotlin {
+    compilerOptions {
+        freeCompilerArgs.add("-Xskip-metadata-version-check")
     }
 }
 dependencies {
