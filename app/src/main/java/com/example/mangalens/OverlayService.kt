@@ -152,6 +152,17 @@ class OverlayService : Service() {
         return total > 0 && different > total * ratio
     }
 
+    // 시스템 상태 표시줄과 내비게이션 바는 번역할 게 없으니 잘라서 보냅니다.
+    private fun cropRect(shot: Bitmap): Rect {
+        fun system(name: String): Int {
+            val id = resources.getIdentifier(name, "dimen", "android")
+            return if (id > 0) resources.getDimensionPixelSize(id) else 0
+        }
+        val top = system("status_bar_height").coerceIn(0, shot.height / 10)
+        val bottom = system("navigation_bar_height").coerceIn(0, shot.height / 10)
+        return Rect(0, top, shot.width, shot.height - bottom)
+    }
+
     private fun buttonRect(): Rect? {
         val lp = button?.layoutParams as? WindowManager.LayoutParams ?: return null
         return Rect(lp.x, lp.y, lp.x + lp.width, lp.y + lp.height).apply { inset(-dp(8), -dp(8)) }
@@ -183,14 +194,14 @@ class OverlayService : Service() {
                 }
                 stable = if (moving) 0 else stable + 1
                 // 화면이 멈췄고 새 내용일 때만, 무료 한도를 넘지 않는 간격으로 요청합니다.
-                if (stable < 2 || !fresh || SystemClock.elapsedRealtime() < nextRequest) continue
+                if (stable < 1 || !fresh || SystemClock.elapsedRealtime() < nextRequest) continue
                 val engine = translator ?: continue
                 nextRequest = SystemClock.elapsedRealtime() + 3000
                 button?.text = "…"
                 try {
                     val started = SystemClock.elapsedRealtime()
                     var count = 0
-                    engine.translate(shot) { bubble ->
+                    engine.translate(shot, cropRect(shot)) { bubble ->
                         count++
                         // 번역하는 사이 화면이 넘어갔다면 중단합니다.
                         val latest = frame

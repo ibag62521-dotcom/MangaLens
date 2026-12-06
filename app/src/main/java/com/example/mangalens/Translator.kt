@@ -74,7 +74,7 @@ class MangaTranslator(private val lang: String, private val key: String, mode: S
         models.filter { it !in missing }.map { blockedUntil[it] ?: 0L }.minOrNull() ?: Long.MAX_VALUE
 
     /** 말풍선이 하나 완성될 때마다 onBubble을 (메인 스레드에서) 부릅니다. */
-    suspend fun translate(bitmap: Bitmap, onBubble: suspend (Bubble) -> Unit) {
+    suspend fun translate(bitmap: Bitmap, crop: Rect, onBubble: suspend (Bubble) -> Unit) {
         var limited: ApiException? = null
         var empty: EmptyResult? = null
         for (model in models) {
@@ -82,12 +82,12 @@ class MangaTranslator(private val lang: String, private val key: String, mode: S
             if ((blockedUntil[model] ?: 0L) > SystemClock.elapsedRealtime()) continue
             try {
                 try {
-                    request(model, bitmap, onBubble, model !in plain)
+                    request(model, bitmap, crop, onBubble, model !in plain)
                 } catch (e: ApiException) {
                     // 생각 수준 설정을 모르는 모델이면 설정 없이 다시 보냅니다.
                     if (e.code == 400 && model !in plain && e.message.orEmpty().contains("thinking", true)) {
                         plain.add(model)
-                        request(model, bitmap, onBubble, false)
+                        request(model, bitmap, crop, onBubble, false)
                     } else throw e
                 }
                 lastModel = model
@@ -141,6 +141,9 @@ class MangaTranslator(private val lang: String, private val key: String, mode: S
             - Keep it short and punchy so it fits a small bubble. Never explain or add notes.
             - Examples: まさかもう… → 설마 벌써…   /   早く着きすぎたな… → 너무 일찍 왔네…   /   えっ… → 어…?
             - Japanese vertical text reads top to bottom, columns from right to left; merge all columns of one bubble into one item.
+            - Always use correct Korean word spacing (띄어쓰기), including in vertical bubbles. Never run words together.
+            - Output the items in reading order as you scan the page: top to bottom, and right to left within the same row.
+              Start writing the first bubble as soon as you find it.
             - Do not invent text. Do not output the same bubble twice.
             $context
 
@@ -153,15 +156,18 @@ class MangaTranslator(private val lang: String, private val key: String, mode: S
         """.trimIndent()
     }
 
-    private suspend fun request(model: String, bitmap: Bitmap, onBubble: suspend (Bubble) -> Unit, fast: Boolean) =
+    private suspend fun request(model: String, bitmap: Bitmap, crop: Rect, onBubble: suspend (Bubble) -> Unit, fast: Boolean) =
         withContext(Dispatchers.IO) {
-            // 긴 변 1280px로 줄여 전송·처리 시간을 줄입니다. 좌표는 0~1000 비율이라 영향 없습니다.
-            val ratio = 1280f / maxOf(bitmap.width, bitmap.height)
+            // 상태 표시줄·내비게이션 바를 잘라내고, 긴 변 1152px로 줄여 전송·처리 시간을 줄입니다.
+            // 좌표는 0~1000 비율로 받아 다시 원래 화면 좌표로 되돌립니다.
+            val region = Bitmap.createBitmap(bitmap, crop.left, crop.top, crop.width(), crop.height())
+            val ratio = 1152f / maxOf(region.width, region.height)
             val sent = if (ratio < 1f) Bitmap.createScaledBitmap(
-                bitmap, (bitmap.width * ratio).toInt(), (bitmap.height * ratio).toInt(), true
-            ) else bitmap
-            val jpeg = ByteArrayOutputStream().also { sent.compress(Bitmap.CompressFormat.JPEG, 80, it) }
-            if (sent !== bitmap) sent.recycle()
+                region, (region.width * ratio).toInt(), (region.height * ratio).toInt(), true
+            ) else region
+            val jpeg = ByteArrayOutputStream().also { sent.compress(Bitmap.CompressFormat.JPEG, 78, it) }
+            if (sent !== region) sent.recycle()
+            region.recycle()
 
             val parts = JSONArray()
                 .put(JSONObject().put("inline_data", JSONObject()
@@ -208,7 +214,7 @@ class MangaTranslator(private val lang: String, private val key: String, mode: S
                     val text = (0 until pieces.length()).joinToString("") { pieces.getJSONObject(it).optString("text") }
                     if (raw.length < 3000) raw.append(text)
                     for (raw in extractor.feed(text)) {
-                        val bubble = parse(raw, bitmap) ?: continue
+                        val bubble = parse(raw, bitmap, crop) ?: continue
                         if (emitted.any { overlapsMostly(it, bubble) }) continue
                         emitted.add(bubble)
                         recent.addLast(bubble.text)
@@ -236,21 +242,21 @@ class MangaTranslator(private val lang: String, private val key: String, mode: S
         return area > 0.5 * smaller
     }
 
-    private fun parse(raw: String, bitmap: Bitmap): Bubble? {
+    private fun parse(raw: String, bitmap: Bitmap, crop: Rect): Bubble? {
         val item = runCatching { JSONObject(raw) }.getOrNull() ?: return null
         val b = item.optJSONArray("b") ?: item.optJSONArray("box_2d") ?: return null
         val ko = item.optString("t").ifEmpty { item.optString("ko") }.trim()
-        val w = bitmap.width
-        val h = bitmap.height
+        val w = crop.width()
+        val h = crop.height()
         val box = Rect(
-            (b.optInt(1) * w / 1000).coerceIn(0, w), (b.optInt(0) * h / 1000).coerceIn(0, h),
-            (b.optInt(3) * w / 1000).coerceIn(0, w), (b.optInt(2) * h / 1000).coerceIn(0, h)
+            crop.left + (b.optInt(1) * w / 1000).coerceIn(0, w), crop.top + (b.optInt(0) * h / 1000).coerceIn(0, h),
+            crop.left + (b.optInt(3) * w / 1000).coerceIn(0, w), crop.top + (b.optInt(2) * h / 1000).coerceIn(0, h)
         )
         if (ko.isEmpty() || box.width() < 8 || box.height() < 8) return null
         val vertical = item.optInt("v", 0) == 1
         val lines = item.optInt("n", 1).coerceIn(1, 12)
         // 글자 한 칸 크기 = (세로쓰기면 가로폭, 아니면 세로높이) ÷ 줄 수
-        val glyph = ((if (vertical) box.width() else box.height()) / lines).coerceIn(10, h / 10)
+        val glyph = ((if (vertical) box.width() else box.height()) / lines).coerceIn(10, bitmap.height / 10)
         return Bubble(box, ko, glyph, vertical, backgroundOf(bitmap, box))
     }
 

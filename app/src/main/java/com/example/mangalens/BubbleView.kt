@@ -43,33 +43,55 @@ class BubbleView(context: Context, private val bubble: Bubble) : View(context) {
         if (stacked) layoutStacked(w0, h0, minSize, maxSize) else layoutFlow(w0, h0, minSize, maxSize)
     }
 
-    // 세로쓰기: 글자를 위에서 아래로, 줄은 오른쪽에서 왼쪽으로 쌓습니다.
+    // 세로쓰기: 글자를 위에서 아래로, 줄은 오른쪽에서 왼쪽으로 쌓습니다. 띄어쓰기는 반 칸 빈틈으로 둡니다.
     private fun layoutStacked(w0: Int, h0: Int, minSize: Float, maxSize: Float) {
-        val chars = bubble.text.replace(Regex("\\.{2,}|…+"), "⋮").filter { !it.isWhitespace() }.map { it.toString() }
-        val n = chars.size
+        val chars = bubble.text.replace(Regex("\\.{2,}|…+"), "⋮").replace(Regex("\\s+"), " ").trim().toList()
         var s = maxSize
-        var cols = 1
-        var perCol = n
-        var found = false
+        var result: List<String>? = null
         while (s >= minSize) {
-            perCol = floor(h0 / (s * 1.05f)).toInt().coerceAtLeast(1)
-            cols = ceil(n / perCol.toFloat()).toInt().coerceAtLeast(1)
-            if (cols * s * 1.1f <= w0) { found = true; break }
+            val cap = floor(h0 / (s * 1.05f)).toInt().coerceAtLeast(1)
+            val split = split(chars, cap)
+            if (split.size * s * 1.1f <= w0) { result = split; break }
             s -= 1f
         }
-        if (!found) {
+        if (result == null) {
             s = minSize
-            perCol = floor(h0 / (s * 1.05f)).toInt().coerceAtLeast(1)
-            cols = ceil(n / perCol.toFloat()).toInt().coerceAtLeast(1)
+            result = split(chars, floor(h0 / (s * 1.05f)).toInt().coerceAtLeast(1))
         }
         size = s
         paint.textSize = s
-        perCol = ceil(n / cols.toFloat()).toInt().coerceAtLeast(1) // 줄마다 글자 수를 고르게
-        columns = chars.chunked(perCol).map { it.joinToString("") }
+        columns = result
         rowH = s * 1.05f
         colW = s * 1.1f
-        boxWidth = maxOf(w0, ceil(cols * colW).toInt() + pad * 2)
+        boxWidth = maxOf(w0, ceil(columns.size * colW).toInt() + pad * 2)
         boxHeight = h0
+    }
+
+    private fun weight(c: Char) = if (c == ' ') 0.5 else 1.0
+
+    // 줄마다 글자 수를 고르게 나누되, 가능하면 띄어쓰기 자리에서 줄을 바꿉니다.
+    private fun split(chars: List<Char>, cap: Int): List<String> {
+        val total = chars.sumOf { weight(it) }
+        val cols = ceil(total / cap).toInt().coerceAtLeast(1)
+        val limit = minOf(cap.toDouble(), ceil(total / cols))
+        val out = mutableListOf<String>()
+        val cur = StringBuilder()
+        var w = 0.0
+        for (ch in chars) {
+            if (ch == ' ') {
+                if (cur.isEmpty()) continue
+                if (w >= limit * 0.7) {
+                    out.add(cur.toString().trimEnd()); cur.setLength(0); w = 0.0
+                    continue
+                }
+            } else if (w + 1.0 > limit + 1e-6 && cur.isNotEmpty()) {
+                out.add(cur.toString().trimEnd()); cur.setLength(0); w = 0.0
+            }
+            cur.append(ch)
+            w += weight(ch)
+        }
+        if (cur.isNotEmpty()) out.add(cur.toString().trimEnd())
+        return out
     }
 
     // 가로쓰기: 원문 영역에 들어가는 가장 큰 글자 크기를 찾습니다.
@@ -116,10 +138,12 @@ class BubbleView(context: Context, private val bubble: Bubble) : View(context) {
         val right = (width + columns.size * colW) / 2f
         columns.forEachIndexed { c, col ->
             val cx = right - (c + 0.5f) * colW
-            val chars = col.toList()
-            val top = (height - chars.size * rowH) / 2f
-            chars.forEachIndexed { r, ch ->
-                canvas.drawText(ch.toString(), cx, top + (r + 0.5f) * rowH + shift, paint)
+            val total = col.sumOf { weight(it) }.toFloat()
+            var y = (height - total * rowH) / 2f
+            col.forEach { ch ->
+                val cell = weight(ch).toFloat() * rowH
+                if (ch != ' ') canvas.drawText(ch.toString(), cx, y + cell / 2f + shift, paint)
+                y += cell
             }
         }
     }
