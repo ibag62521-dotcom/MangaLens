@@ -72,6 +72,7 @@ class OverlayService : Service() {
     private var loop: Job? = null
     @Volatile private var liveItems: List<OcrItem>? = null
     private var startedAt = 0L
+    private var lastStaleCheck = 0L
     private var frameCheckedAt = 0L
 
     // 이미 번역한 페이지는 저장해 두었다가, 다시 보면 요청 없이 바로 보여줍니다.
@@ -285,7 +286,7 @@ class OverlayService : Service() {
             var nextRequest = 0L
             var staleCount = 0
             while (isActive) {
-                delay(250)
+                delay(150)
                 // 시작 직후 첫 화면이 안 들어오는 경우를 대비합니다. 화면이 안 바뀌면 캡처가 멈춰 있을 수 있어서, 프레임이 없으면 캡처를 다시 연결합니다.
                 if (frame == null && SystemClock.elapsedRealtime() - frameCheckedAt > 1500) {
                     frameCheckedAt = SystemClock.elapsedRealtime()
@@ -344,6 +345,7 @@ class OverlayService : Service() {
                         (local != null && (!engine.hasUsable() || engine.nextAvailable() > SystemClock.elapsedRealtime()))
                     val parallel = !useOffline && (mode == "fast" || mode == "quality")
                     liveItems = null
+                    scope.launch { engine.preEncode(shot, crop) } // 글자 인식과 동시에 이미지를 미리 압축
                     val ocrJob = scope.async {
                         try {
                             scanner?.scan(shot, crop).also { liveItems = it }
@@ -378,7 +380,9 @@ class OverlayService : Service() {
                         collected.add(bubble)
                         // 번역하는 사이 화면이 넘어갔다면 중단합니다.
                         val latest = frame
-                        if (staleCount < 2 && latest != null && changed(now, signature(latest), shot.width, shot.height, 0.15f)) throw Stale()
+                        val checkNow = SystemClock.elapsedRealtime() - lastStaleCheck > 600
+                        if (checkNow) lastStaleCheck = SystemClock.elapsedRealtime()
+                        if (checkNow && staleCount < 2 && latest != null && changed(now, signature(latest), shot.width, shot.height, 0.15f)) throw Stale()
                         try {
                             addBubble(bubble)
                         } catch (e: Exception) {
@@ -394,7 +398,7 @@ class OverlayService : Service() {
                         local.translate(ocrJob.await().orEmpty(), sink)
                     } else {
                         try {
-                            engine.translate(shot, crop, itemsOf, tier, sink)
+                            engine.translate(shot, crop, itemsOf, tier, sink, hints = items)
                             label = engine.lastModel
                         } catch (e: ApiException) {
                             val fallback = if (parallel) ocrJob.await() else items

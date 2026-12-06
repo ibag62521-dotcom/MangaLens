@@ -114,6 +114,8 @@ class MangaTranslator {
     private val badKey = HashSet<String>()
     private val plain = HashSet<String>() // thinkingConfig를 못 쓰는 Gemini 모델
     private val recent = ArrayDeque<String>()
+    @Volatile private var hints: List<OcrItem>? = null // 기기가 먼저 읽은 글자(번호 붙여 모델에 참고로 전달)
+    @Volatile private var encoded: Triple<Bitmap, Rect, String>? = null
     private val learned = LinkedHashMap<String, String>() // 앞 페이지에서 알아낸 인물 이름 (원문=한글)
     private val notices = ArrayDeque<String>()
     var lastModel = ""
@@ -143,7 +145,8 @@ class MangaTranslator {
     fun nextAvailable(): Long =
         CANDIDATES.filter { usable(it) }.minOfOrNull { blockedUntil[it.id] ?: 0L } ?: Long.MAX_VALUE
 
-    suspend fun translate(bitmap: Bitmap, crop: Rect, itemsOf: suspend () -> List<OcrItem>, tier: Tier, onBubble: suspend (Bubble) -> Unit, hybridOnly: Boolean = false, maxTries: Int = 99) {
+    suspend fun translate(bitmap: Bitmap, crop: Rect, itemsOf: suspend () -> List<OcrItem>, tier: Tier, onBubble: suspend (Bubble) -> Unit, hybridOnly: Boolean = false, maxTries: Int = 99, hints: List<OcrItem>? = null) {
+        this.hints = hints?.takeIf { it.isNotEmpty() }
         val order = (if (tier == Tier.LIGHT) LIGHT_ORDER else STRONG_ORDER).mapNotNull { id -> CANDIDATES.firstOrNull { it.id == id } }
         var tried = false
         var attempts = 0
@@ -254,7 +257,20 @@ class MangaTranslator {
         }
     }
 
+    /** 글자 인식이 도는 동안 이미지를 미리 압축해 둡니다. */
+    suspend fun preEncode(bitmap: Bitmap, crop: Rect) = withContext(Dispatchers.Default) {
+        runCatching { encode(bitmap, crop) }
+        Unit
+    }
+
     private fun encode(bitmap: Bitmap, crop: Rect): String {
+        encoded?.let { if (it.first === bitmap && it.second == crop) return it.third }
+        val result = encodeNow(bitmap, crop)
+        encoded = Triple(bitmap, Rect(crop), result)
+        return result
+    }
+
+    private fun encodeNow(bitmap: Bitmap, crop: Rect): String {
         val region = Bitmap.createBitmap(bitmap, crop.left, crop.top, crop.width(), crop.height())
         val ratio = 1152f / maxOf(region.width, region.height)
         val sent = if (ratio < 1f) Bitmap.createScaledBitmap(
@@ -283,6 +299,10 @@ class MangaTranslator {
         val context = if (recent.isEmpty()) "" else
             "\nEarlier lines from this story (keep names, speech style and terms consistent):\n" +
                 recent.joinToString("\n") { "- $it" }
+        val ocr = hints?.let { list ->
+            "\nOn-device OCR already read these text lines of the page (numbered; may contain misreads, the image is the truth; [..] is furigana):\n" +
+                list.mapIndexed { i, it -> "${i + 1}. ${it.source}${if (it.furigana.isBlank()) "" else " [${it.furigana}]"}" }.joinToString("\n") + "\n"
+        }.orEmpty()
         val names = if (fullGlossary().isBlank()) "" else
             "\nGlossary - always use EXACTLY these Korean names and terms:\n${fullGlossary()}\n"
         return """
@@ -311,10 +331,14 @@ class MangaTranslator {
               (e.g. 薫子 with かおる above 薫 and こ above 子 => かおるこ => 카오루코, NOT 카오코; 昴 with すばる => 스바루).
               Write names the way official Korean releases do and keep them identical on every page.
             - Do not invent text. Do not output the same bubble twice.
-            $names$context
+            $ocr$names$context
 
-            Output only a JSON array. Each item has exactly these keys:
-            "b": [ymin,xmin,ymax,xmax] tightly around the original text of that bubble, normalized to 0-1000
+            - Short interjections such as なっ, えっ, はっ, ちょっ are exclamations (뭐?!, 어…, 헉, 잠깐), never names.
+            - Never output the same sentence twice and never split one sentence into two items.
+
+            Output only a JSON array. Each item has these keys:
+            "i": only if OCR lines are listed above: array of the OCR line numbers that make up this bubble (use the image to decide which lines belong together), or [] if none match
+            "b": [ymin,xmin,ymax,xmax] tightly around the original text of that bubble, normalized to 0-1000 (you may omit it when "i" is not empty)
             "t": the Korean translation
             "k": (optional) personal names that appear in this bubble, as "原文=한글" separated by ";" (e.g. "薫子=카오루코")
             "n": how many text lines (or columns, if vertical) the original has
@@ -395,9 +419,22 @@ class MangaTranslator {
 
     private fun parse(raw: String, bitmap: Bitmap, crop: Rect): Bubble? {
         val item = runCatching { JSONObject(raw) }.getOrNull() ?: return null
-        val b = item.optJSONArray("b") ?: item.optJSONArray("box_2d") ?: return null
+        val b0 = item.optJSONArray("b") ?: item.optJSONArray("box_2d")
         val ko = item.optString("t").ifEmpty { item.optString("ko") }.trim()
         item.optString("k").takeIf { it.isNotBlank() }?.let { learn(it) }
+        // 모델이 알려 준 글자 번호로, 기기가 읽은 정확한 위치를 씁니다. (모델이 말하는 좌표는 어긋날 때가 있어요)
+        val ids = item.optJSONArray("i")
+        val known = hints
+        if (ko.isNotEmpty() && ids != null && known != null) {
+            val picked = (0 until ids.length()).mapNotNull { known.getOrNull(ids.optInt(it) - 1) }.distinct()
+            if (picked.isNotEmpty()) {
+                val union = Rect(picked[0].box)
+                picked.forEach { union.union(it.box) }
+                val glyphs = picked.map { it.glyph }.sorted()
+                return Bubble(union, ko, glyphs[glyphs.size / 2], picked.count { it.vertical } * 2 > picked.size, picked[0].background)
+            }
+        }
+        val b = b0 ?: return null
         val w = crop.width()
         val h = crop.height()
         val box = Rect(
