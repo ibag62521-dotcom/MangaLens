@@ -43,6 +43,15 @@ class MainActivity : Activity() {
     override fun onPause() {
         super.onPause()
         ui.removeCallbacks(poller)
+        pushConfig()
+    }
+
+    // 실행 중인 번역에 바뀐 설정(모드·키·언어 등)을 바로 알려 줍니다. 화면 공유를 다시 할 필요가 없어요.
+    private fun pushConfig() {
+        if (!OverlayService.running) return
+        runCatching {
+            startService(Intent(this, OverlayService::class.java).setAction(OverlayService.ACTION_CONFIG))
+        }
     }
 
     // ---- 오프라인 모델(Gemma 4 E2B, 약 2.6GB, Apache-2.0) 내려받기 ----
@@ -174,8 +183,8 @@ class MainActivity : Activity() {
         root.addSpaced(label("원본 언어", 13f, p.sub), 28)
         root.addSpaced(segmentRow("lang", "ja", listOf("ja" to "일본어", "en" to "영어")), 8)
         root.addSpaced(label("번역 모드", 13f, p.sub), 20)
-        root.addSpaced(segmentRow("mode", "fast", listOf("fast" to "빠름", "quality" to "정확", "offline" to "오프라인")), 8)
-        root.addSpaced(label("정확: 성능 좋은 모델부터 쓰지만 하루 사용 횟수가 적어 금방 빠른 모델로 넘어가요.\n오프라인: 인터넷·API 키 없이 기기 안에서만 번역해요. 품질은 Gemini보다 낮을 수 있고 첫 실행이 느려요.", 13f, p.sub), 6)
+        root.addSpaced(segmentRow("mode", "auto", listOf("auto" to "자동", "fast" to "빠름", "quality" to "정확", "offline" to "오프라인")), 8)
+        root.addSpaced(label("자동: 장면이 단순하면 한도가 넉넉한 가벼운 모델, 복잡하면 성능 좋은 모델을 알아서 골라요. 글자 없는 장면은 요청 없이 건너뛰고, 본 페이지는 저장해 둬요.\n빠름/정확: 한쪽 모델만 우선 사용해요. 한도가 차면 다음 모델 → 모든 모델이 차면 오프라인 모델로 자동으로 넘어가요.\n오프라인: 인터넷·API 키 없이 기기 안에서만 번역해요.", 13f, p.sub), 6)
         root.addSpaced(label("이름 사전 (선택)", 13f, p.sub), 24)
         val glossary = EditText(this).apply {
             hint = "한 줄에 하나씩\n昴=스바루\n凛太郎=린타로"
@@ -199,39 +208,47 @@ class MainActivity : Activity() {
         root.addSpaced(label("인물 이름과 용어를 적어 두면 어느 페이지에서나 같은 한글 이름으로 번역해요.", 13f, p.sub), 6)
         root.addSpaced(modelCard(), 16)
 
-        root.addSpaced(label("Gemini API 키", 13f, p.sub), 24)
-        val input = EditText(this).apply {
-            hint = "키를 붙여 넣으세요"
-            setText(prefs.getString("key", ""))
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            textSize = 15f
-            setTextColor(p.text)
-            setHintTextColor(p.sub)
-            background = rounded(p.card, 12)
-            setPadding(dp(14), dp(14), dp(14), dp(14))
-            addTextChangedListener(object : TextWatcher {
-                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
-                override fun afterTextChanged(s: Editable?) {
-                    prefs.edit().putString("key", s.toString().trim()).apply()
-                }
-            })
-        }
-        root.addSpaced(input, 8)
-        root.addSpaced(label("키 발급받기 (aistudio.google.com/apikey)", 15f, p.blue).apply {
-            setOnClickListener {
-                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://aistudio.google.com/apikey")))
+        root.addSpaced(label("무료 API 키 (하나 이상, 많을수록 한도가 늘어요)", 13f, p.sub), 24)
+        listOf(
+            Triple("key", "Gemini (권장)", "aistudio.google.com/apikey"),
+            Triple("key_groq", "Groq", "console.groq.com/keys"),
+            Triple("key_mistral", "Mistral", "console.mistral.ai/api-keys"),
+            Triple("key_github", "GitHub Models (토큰)", "github.com/settings/personal-access-tokens"),
+            Triple("key_openrouter", "OpenRouter", "openrouter.ai/keys")
+        ).forEach { (pref, name, link) ->
+            root.addSpaced(label(name, 13f, p.text, true), 14)
+            val field = EditText(this).apply {
+                hint = "키를 붙여 넣으세요"
+                setText(prefs.getString(pref, ""))
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                textSize = 15f
+                setTextColor(p.text)
+                setHintTextColor(p.sub)
+                background = rounded(p.card, 12)
+                setPadding(dp(14), dp(14), dp(14), dp(14))
+                addTextChangedListener(object : TextWatcher {
+                    override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                    override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                    override fun afterTextChanged(s: Editable?) {
+                        prefs.edit().putString(pref, s.toString().trim()).apply()
+                    }
+                })
             }
-        }, 8)
+            root.addSpaced(field, 6)
+            root.addSpaced(label("키 발급받기 ($link)", 14f, p.blue).apply {
+                setOnClickListener { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://$link"))) }
+            }, 6)
+        }
+        root.addSpaced(label("키는 이 폰에만 저장돼요. 모델이 한도에 걸리면 다음 모델·다음 서비스로 자동으로 넘어가요.", 13f, p.sub), 8)
 
         val guide = card()
         guide.addView(label("사용 방법", 17f, p.text, true))
-        guide.addSpaced(label("1. 번역 시작을 누르고 권한을 허용해요\n2. '전체 화면' 공유를 선택해요\n3. 만화를 열면 자동으로 번역해요\n4. 떠 있는 버튼으로 일시정지·재개해요\n5. 번역을 누르면 원문이 보여요", 15f, p.sub), 8)
+        guide.addSpaced(label("1. 번역 시작을 누르고 권한을 허용해요\n2. '전체 화면' 공유를 선택해요\n3. 만화를 열면 자동으로 번역해요\n4. 떠 있는 버튼으로 일시정지·재개해요\n5. 버튼을 길게 누르면 글자를 못 찾은 장면도 강제로 번역해요", 15f, p.sub), 8)
         root.addSpaced(guide, 24)
 
         root.addSpaced(button("번역 시작", p.blue, -1) { start() }, 24)
         root.addSpaced(button("종료", p.card, p.red) { stopService(Intent(this, OverlayService::class.java)) }, 12)
-        root.addSpaced(label("공유 중인 화면 이미지가 Google로 전송되고, 무료 등급에서는 제품 개선에 쓰일 수 있어요. 개인정보 화면을 보기 전에는 종료해 주세요.", 13f, p.sub), 16)
+        root.addSpaced(label("온라인 모드에서는 공유 중인 화면 이미지가 사용 중인 서비스(Google·Groq·Mistral·GitHub·OpenRouter)로 전송되고, 무료 등급에서는 제품 개선에 쓰일 수 있어요. 개인정보 화면을 보기 전에는 종료해 주세요.", 13f, p.sub), 16)
 
         window.statusBarColor = p.bg
         window.navigationBarColor = p.bg
@@ -254,6 +271,7 @@ class MainActivity : Activity() {
                 if (code == current) background = rounded(p.thumb, 8)
                 setOnClickListener {
                     prefs.edit().putString(key, code).apply()
+                    pushConfig()
                     render()
                 }
             }
@@ -263,12 +281,15 @@ class MainActivity : Activity() {
     }
 
     private fun start() {
-        if (prefs.getString("mode", "fast") == "offline" && !modelReady()) {
+        val mode = prefs.getString("mode", "auto")
+        val hasKey = listOf("key", "key_groq", "key_mistral", "key_github", "key_openrouter")
+            .any { !prefs.getString(it, "").isNullOrBlank() }
+        if (mode == "offline" && !modelReady()) {
             Toast.makeText(this, "오프라인 모델을 먼저 받아 주세요", Toast.LENGTH_LONG).show()
             return
         }
-        if (prefs.getString("mode", "fast") != "offline" && prefs.getString("key", "").isNullOrBlank()) {
-            Toast.makeText(this, "Gemini API 키를 먼저 입력해 주세요", Toast.LENGTH_LONG).show()
+        if (mode != "offline" && !hasKey && !modelReady()) {
+            Toast.makeText(this, "API 키를 하나 이상 입력하거나 오프라인 모델을 받아 주세요", Toast.LENGTH_LONG).show()
             return
         }
         if (!Settings.canDrawOverlays(this)) {
@@ -287,11 +308,6 @@ class MainActivity : Activity() {
             Intent(this, OverlayService::class.java)
                 .putExtra("code", resultCode)
                 .putExtra("data", data)
-                .putExtra("lang", prefs.getString("lang", "ja"))
-                .putExtra("key", prefs.getString("key", ""))
-                .putExtra("mode", prefs.getString("mode", "fast"))
-                .putExtra("glossary", prefs.getString("glossary", ""))
-                .putExtra("model", if (modelReady()) modelFile().path else null as String?)
         )
         moveTaskToBack(true)
     }

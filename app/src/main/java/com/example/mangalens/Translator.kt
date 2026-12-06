@@ -20,13 +20,53 @@ class ApiException(val code: Int, message: String) : Exception(message)
 
 class EmptyResult(message: String) : Exception(message)
 
-// 빠름: 한도가 넉넉한 가벼운 모델 먼저 / 정확: 성능 좋은 모델 먼저. 한도에 걸리면 다음 모델로 넘어갑니다.
-private val FAST = listOf(
-    "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash", "gemini-3-flash-preview"
+/** 장면이 단순하면 LIGHT(한도가 넉넉한 모델 먼저), 복잡하면 STRONG(성능 좋은 모델 먼저) */
+enum class Tier { LIGHT, STRONG }
+
+private class Candidate(val provider: String, val model: String) {
+    val id get() = "$provider:$model"
+}
+
+// 그림을 읽을 수 있고 무료 사용량이 있는 모델들. 모델 이름이 바뀌었거나 이 키로 못 쓰면 알아서 건너뜁니다.
+private val CANDIDATES = listOf(
+    Candidate("gemini", "gemini-3.5-flash-lite"),
+    Candidate("gemini", "gemini-3.1-flash-lite"),
+    Candidate("gemini", "gemini-3.6-flash"),
+    Candidate("gemini", "gemini-3.8-flash"),
+    Candidate("gemini", "gemini-3-flash-preview"),
+    Candidate("groq", "qwen/qwen3.8-27b"),
+    Candidate("groq", "meta-llama/llama-4-scout-17b-16e-instruct"),
+    Candidate("mistral", "mistral-small-latest"),
+    Candidate("github", "openai/gpt-4o-mini"),
+    Candidate("github", "openai/gpt-4o"),
+    Candidate("openrouter", "openrouter/free"),
+    Candidate("openrouter", "qwen/qwen2.5-vl-72b-instruct:free")
 )
-private val QUALITY = listOf(
-    "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3-flash-preview"
+
+private val LIGHT_ORDER = listOf(
+    "gemini:gemini-3.5-flash-lite", "gemini:gemini-3.1-flash-lite", "groq:qwen/qwen3.8-27b",
+    "mistral:mistral-small-latest", "github:openai/gpt-4o-mini", "openrouter:openrouter/free",
+    "groq:meta-llama/llama-4-scout-17b-16e-instruct", "gemini:gemini-3.6-flash", "gemini:gemini-3.8-flash",
+    "gemini:gemini-3-flash-preview", "github:openai/gpt-4o", "openrouter:qwen/qwen2.5-vl-72b-instruct:free"
 )
+private val STRONG_ORDER = listOf(
+    "gemini:gemini-3.8-flash", "gemini:gemini-3.6-flash", "github:openai/gpt-4o", "groq:qwen/qwen3.8-27b",
+    "mistral:mistral-small-latest", "gemini:gemini-3-flash-preview", "gemini:gemini-3.5-flash-lite",
+    "gemini:gemini-3.1-flash-lite", "openrouter:openrouter/free", "groq:meta-llama/llama-4-scout-17b-16e-instruct",
+    "github:openai/gpt-4o-mini", "openrouter:qwen/qwen2.5-vl-72b-instruct:free"
+)
+
+private val PROVIDER_NAMES = mapOf(
+    "gemini" to "Gemini", "groq" to "Groq", "mistral" to "Mistral", "github" to "GitHub Models", "openrouter" to "OpenRouter"
+)
+
+private fun endpoint(provider: String) = when (provider) {
+    "groq" -> "https://api.groq.com/openai/v1/chat/completions"
+    "mistral" -> "https://api.mistral.ai/v1/chat/completions"
+    "openrouter" -> "https://openrouter.ai/api/v1/chat/completions"
+    "github" -> "https://models.github.ai/inference/chat/completions"
+    else -> ""
+}
 
 // 스트리밍으로 조금씩 도착하는 JSON 배열에서, 완성된 객체를 하나씩 꺼냅니다.
 private class ObjectExtractor {
@@ -59,65 +99,104 @@ private class ObjectExtractor {
     }
 }
 
-class MangaTranslator(private val lang: String, private val key: String, mode: String, private val glossary: String = "") {
+/**
+ * 온라인 번역. Gemini는 그림을 보고 말풍선 위치까지 직접 찾고,
+ * 그 밖의 서비스(Groq·Mistral·GitHub·OpenRouter)는 기기에서 찾은 위치(OCR)에 번역만 받아 옵니다.
+ * 한도가 차거나 쓸 수 없는 모델은 알아서 건너뛰고 다음 모델로 넘어갑니다.
+ */
+class MangaTranslator {
+    private var lang = "ja"
+    private var keys: Map<String, String> = emptyMap()
+    private var glossary = ""
 
-    private val models = if (mode == "quality") QUALITY else FAST
     private val blockedUntil = HashMap<String, Long>()
     private val missing = HashSet<String>()
-    private val plain = HashSet<String>() // thinkingConfig를 못 쓰는 모델
+    private val badKey = HashSet<String>()
+    private val plain = HashSet<String>() // thinkingConfig를 못 쓰는 Gemini 모델
     private val recent = ArrayDeque<String>()
+    private val notices = ArrayDeque<String>()
     var lastModel = ""
         private set
 
+    fun update(lang: String, keys: Map<String, String>, glossary: String) {
+        if (keys != this.keys) badKey.clear() // 키를 바꿨으면 다시 시도합니다.
+        this.lang = lang
+        this.keys = keys
+        this.glossary = glossary
+    }
+
+    fun takeNotices(): List<String> {
+        val all = notices.toList()
+        notices.clear()
+        return all
+    }
+
+    private fun usable(c: Candidate) =
+        !keys[c.provider].isNullOrBlank() && c.id !in missing && c.provider !in badKey
+
+    /** 지금 시도해 볼 수 있는 모델이 하나라도 있는지(키가 있고 막히지 않았는지) */
+    fun hasUsable() = CANDIDATES.any { usable(it) }
+
     /** 모든 모델이 한도에 걸렸을 때, 가장 빨리 풀리는 시각 */
     fun nextAvailable(): Long =
-        models.filter { it !in missing }.map { blockedUntil[it] ?: 0L }.minOrNull() ?: Long.MAX_VALUE
+        CANDIDATES.filter { usable(it) }.minOfOrNull { blockedUntil[it.id] ?: 0L } ?: Long.MAX_VALUE
 
-    /** 말풍선이 하나 완성될 때마다 onBubble을 (메인 스레드에서) 부릅니다. */
-    suspend fun translate(bitmap: Bitmap, crop: Rect, onBubble: suspend (Bubble) -> Unit) {
-        var limited: ApiException? = null
+    suspend fun translate(bitmap: Bitmap, crop: Rect, items: List<OcrItem>, tier: Tier, onBubble: suspend (Bubble) -> Unit) {
+        val order = (if (tier == Tier.LIGHT) LIGHT_ORDER else STRONG_ORDER).mapNotNull { id -> CANDIDATES.firstOrNull { it.id == id } }
+        var tried = false
         var empty: EmptyResult? = null
-        for (model in models) {
-            if (model in missing) continue
-            if ((blockedUntil[model] ?: 0L) > SystemClock.elapsedRealtime()) continue
+        for (c in order) {
+            if (!usable(c)) continue
+            if ((blockedUntil[c.id] ?: 0L) > SystemClock.elapsedRealtime()) continue
+            if (c.provider != "gemini" && items.isEmpty()) continue // 위치를 모르면 Gemini만 가능
+            tried = true
             try {
-                try {
-                    request(model, bitmap, crop, onBubble, model !in plain)
-                } catch (e: ApiException) {
-                    // 생각 수준 설정을 모르는 모델이면 설정 없이 다시 보냅니다.
-                    if (e.code == 400 && model !in plain && e.message.orEmpty().contains("thinking", true)) {
-                        plain.add(model)
-                        request(model, bitmap, crop, onBubble, false)
-                    } else throw e
+                if (c.provider == "gemini") {
+                    try {
+                        geminiRequest(c, bitmap, crop, onBubble, c.id !in plain)
+                    } catch (e: ApiException) {
+                        // 생각 수준 설정을 모르는 모델이면 설정 없이 다시 보냅니다.
+                        if (e.code == 400 && c.id !in plain && e.message.orEmpty().contains("thinking", true)) {
+                            plain.add(c.id)
+                            geminiRequest(c, bitmap, crop, onBubble, false)
+                        } else throw e
+                    }
+                } else {
+                    hybridRequest(c, bitmap, crop, items, onBubble)
                 }
-                lastModel = model
+                lastModel = "${PROVIDER_NAMES[c.provider]} ${c.model.substringAfterLast('/')}"
                 return
             } catch (e: ApiException) {
-                when {
-                    e.code == 429 -> {
-                        val daily = e.message.orEmpty().contains("day", ignoreCase = true)
-                        blockedUntil[model] = SystemClock.elapsedRealtime() + if (daily) untilPacificMidnight() else 65_000L
-                        limited = e
-                    }
-                    e.code == 404 || (e.code == 400 && !e.message.orEmpty().contains("key", true)) -> {
-                        missing.add(model)
-                        limited = e
-                    }
-                    e.code in 500..599 -> {
-                        blockedUntil[model] = SystemClock.elapsedRealtime() + 30_000L
-                        limited = e
-                    }
-                    else -> throw e
-                }
+                classify(c, e)
             } catch (e: EmptyResult) {
-                // 이 모델이 쓸모없는 답을 줬으니 잠시 쉬고 다음 모델로 넘어갑니다.
-                blockedUntil[model] = SystemClock.elapsedRealtime() + 60_000L
+                blockedUntil[c.id] = SystemClock.elapsedRealtime() + 60_000L
                 empty = e
             }
         }
-        if (empty != null && limited == null) throw empty
-        throw if (limited != null) ApiException(429, "모든 무료 모델의 한도를 사용했어요")
-        else ApiException(429, "사용할 수 있는 모델이 없어요")
+        if (!hasUsable()) throw ApiException(401, "사용할 수 있는 API 키가 없어요")
+        if (!tried && empty == null) throw ApiException(429, "지금 시도할 수 있는 모델이 없어요")
+        if (empty != null && nextAvailable() <= SystemClock.elapsedRealtime()) throw empty
+        throw ApiException(429, "모든 무료 모델의 한도를 사용했어요")
+    }
+
+    private fun classify(c: Candidate, e: ApiException) {
+        val message = e.message.orEmpty()
+        val name = PROVIDER_NAMES[c.provider] ?: c.provider
+        when {
+            e.code == 429 -> {
+                val daily = message.contains("day", true) || message.contains("daily", true)
+                blockedUntil[c.id] = SystemClock.elapsedRealtime() +
+                    if (daily) (if (c.provider == "gemini") untilPacificMidnight() else 6 * 3600_000L) else 65_000L
+            }
+            e.code == 401 || (e.code == 403 && (c.provider != "gemini" || message.contains("key", true))) ||
+                (e.code == 400 && c.provider == "gemini" && message.contains("key", true)) -> {
+                badKey.add(c.provider)
+                notices.add("$name 키를 확인해 주세요 ($message)")
+            }
+            e.code == 400 || e.code == 403 || e.code == 404 || e.code == 422 -> missing.add(c.id) // 이 키로는 못 쓰는 모델
+            e.code in 500..599 -> blockedUntil[c.id] = SystemClock.elapsedRealtime() + 30_000L
+            else -> blockedUntil[c.id] = SystemClock.elapsedRealtime() + 60_000L
+        }
     }
 
     // 하루 한도는 미국 태평양 시간 자정에 초기화됩니다. (한국 시간으로 겨울 오후 5시, 여름 오후 4시)
@@ -128,10 +207,40 @@ class MangaTranslator(private val lang: String, private val key: String, mode: S
         return java.time.Duration.between(now, reset).toMillis() + 60_000L
     }
 
-    private fun prompt(): String {
+    private fun remember(text: String) {
+        recent.addLast(text)
+        if (recent.size > 8) recent.removeFirst()
+    }
+
+    // 상태 표시줄·내비게이션 바를 잘라내고 긴 변 1152px로 줄여 JPEG로 만듭니다.
+    private fun encode(bitmap: Bitmap, crop: Rect): String {
+        val region = Bitmap.createBitmap(bitmap, crop.left, crop.top, crop.width(), crop.height())
+        val ratio = 1152f / maxOf(region.width, region.height)
+        val sent = if (ratio < 1f) Bitmap.createScaledBitmap(
+            region, (region.width * ratio).toInt(), (region.height * ratio).toInt(), true
+        ) else region
+        val jpeg = ByteArrayOutputStream().also { sent.compress(Bitmap.CompressFormat.JPEG, 78, it) }
+        if (sent !== region) sent.recycle()
+        region.recycle()
+        return Base64.encodeToString(jpeg.toByteArray(), Base64.NO_WRAP)
+    }
+
+    private fun errorMessage(raw: String): String = runCatching {
+        val json = JSONObject(raw)
+        val err = json.opt("error")
+        when (err) {
+            is JSONObject -> err.optString("message")
+            is String -> err
+            else -> json.optString("message")
+        }
+    }.getOrDefault("")
+
+    // ---------------- Gemini: 그림을 보고 말풍선 위치까지 직접 찾습니다 ----------------
+
+    private fun geminiPrompt(): String {
         val source = if (lang == "ja") "Japanese" else "English"
         val context = if (recent.isEmpty()) "" else
-            "\nEarlier lines from this story (keep names, terms and speech style consistent):\n" +
+            "\nEarlier lines from this story (keep names, speech style and terms consistent):\n" +
                 recent.joinToString("\n") { "- $it" }
         val names = if (glossary.isBlank()) "" else
             "\nGlossary - always use EXACTLY these Korean names and terms:\n$glossary\n"
@@ -168,24 +277,12 @@ class MangaTranslator(private val lang: String, private val key: String, mode: S
         """.trimIndent()
     }
 
-    private suspend fun request(model: String, bitmap: Bitmap, crop: Rect, onBubble: suspend (Bubble) -> Unit, fast: Boolean) =
+    private suspend fun geminiRequest(c: Candidate, bitmap: Bitmap, crop: Rect, onBubble: suspend (Bubble) -> Unit, fast: Boolean) =
         withContext(Dispatchers.IO) {
-            // 상태 표시줄·내비게이션 바를 잘라내고, 긴 변 1152px로 줄여 전송·처리 시간을 줄입니다.
-            // 좌표는 0~1000 비율로 받아 다시 원래 화면 좌표로 되돌립니다.
-            val region = Bitmap.createBitmap(bitmap, crop.left, crop.top, crop.width(), crop.height())
-            val ratio = 1152f / maxOf(region.width, region.height)
-            val sent = if (ratio < 1f) Bitmap.createScaledBitmap(
-                region, (region.width * ratio).toInt(), (region.height * ratio).toInt(), true
-            ) else region
-            val jpeg = ByteArrayOutputStream().also { sent.compress(Bitmap.CompressFormat.JPEG, 78, it) }
-            if (sent !== region) sent.recycle()
-            region.recycle()
-
+            val image = encode(bitmap, crop)
             val parts = JSONArray()
-                .put(JSONObject().put("inline_data", JSONObject()
-                    .put("mime_type", "image/jpeg")
-                    .put("data", Base64.encodeToString(jpeg.toByteArray(), Base64.NO_WRAP))))
-                .put(JSONObject().put("text", prompt()))
+                .put(JSONObject().put("inline_data", JSONObject().put("mime_type", "image/jpeg").put("data", image)))
+                .put(JSONObject().put("text", geminiPrompt()))
             val body = JSONObject()
                 .put("contents", JSONArray().put(JSONObject().put("parts", parts)))
                 .put("generationConfig", JSONObject().put("responseMimeType", "application/json").apply {
@@ -193,7 +290,7 @@ class MangaTranslator(private val lang: String, private val key: String, mode: S
                     if (fast) put("thinkingConfig", JSONObject().put("thinkingLevel", "minimal"))
                 })
 
-            val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:streamGenerateContent?alt=sse")
+            val url = URL("https://generativelanguage.googleapis.com/v1beta/models/${c.model}:streamGenerateContent?alt=sse")
             val http = url.openConnection() as HttpURLConnection
             try {
                 http.requestMethod = "POST"
@@ -201,13 +298,11 @@ class MangaTranslator(private val lang: String, private val key: String, mode: S
                 http.readTimeout = 30000
                 http.doOutput = true
                 http.setRequestProperty("Content-Type", "application/json")
-                http.setRequestProperty("x-goog-api-key", key)
+                http.setRequestProperty("x-goog-api-key", keys["gemini"].orEmpty())
                 http.outputStream.use { it.write(body.toString().toByteArray()) }
                 if (http.responseCode != 200) {
                     val error = http.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
-                    val message = runCatching { JSONObject(error).getJSONObject("error").getString("message") }
-                        .getOrDefault("")
-                    throw ApiException(http.responseCode, message)
+                    throw ApiException(http.responseCode, errorMessage(error))
                 }
                 val extractor = ObjectExtractor()
                 val emitted = mutableListOf<Bubble>()
@@ -225,21 +320,19 @@ class MangaTranslator(private val lang: String, private val key: String, mode: S
                     val pieces = candidate?.optJSONObject("content")?.optJSONArray("parts") ?: continue
                     val text = (0 until pieces.length()).joinToString("") { pieces.getJSONObject(it).optString("text") }
                     if (raw.length < 3000) raw.append(text)
-                    for (raw in extractor.feed(text)) {
-                        val bubble = parse(raw, bitmap, crop) ?: continue
+                    for (obj in extractor.feed(text)) {
+                        val bubble = parse(obj, bitmap, crop) ?: continue
                         if (emitted.any { overlapsMostly(it, bubble) }) continue
                         emitted.add(bubble)
-                        recent.addLast(bubble.text)
-                        if (recent.size > 8) recent.removeFirst()
+                        remember(bubble.text)
                         withContext(Dispatchers.Main) { onBubble(bubble) }
                     }
                 }
-                // 아무것도 못 얻었는데 빈 배열도 아니면 이유를 알려 줍니다.
                 if (emitted.isEmpty()) {
-                    val body = raw.toString().trim()
-                    if (body.isEmpty()) throw EmptyResult("응답이 비었어요 ($model${if (reason.isEmpty()) "" else ", $reason"})")
-                    if (!Regex("\\[\\s*]").containsMatchIn(body))
-                        throw EmptyResult("응답을 읽지 못했어요 ($model): ${body.take(100)}")
+                    val body2 = raw.toString().trim()
+                    if (body2.isEmpty()) throw EmptyResult("응답이 비었어요 (${c.model}${if (reason.isEmpty()) "" else ", $reason"})")
+                    if (!Regex("\\[\\s*]").containsMatchIn(body2))
+                        throw EmptyResult("응답을 읽지 못했어요 (${c.model}): ${body2.take(100)}")
                 }
             } finally {
                 http.disconnect()
@@ -268,12 +361,10 @@ class MangaTranslator(private val lang: String, private val key: String, mode: S
         // 일본어에서 모델이 세로쓰기 표시를 빠뜨려도, 폭보다 훨씬 길쭉한 영역은 세로쓰기로 봅니다.
         val vertical = lang == "ja" && (item.optInt("v", 0) == 1 || box.height() > box.width() * 1.4f)
         val lines = item.optInt("n", 1).coerceIn(1, 12)
-        // 글자 한 칸 크기 = (세로쓰기면 가로폭, 아니면 세로높이) ÷ 줄 수
         val glyph = ((if (vertical) box.width() else box.height()) / lines).coerceIn(10, bitmap.height / 10)
         return Bubble(box, ko, glyph, vertical, backgroundOf(bitmap, box))
     }
 
-    // 글자 영역 테두리에서 밝기가 중간인 색을 바탕색으로 사용합니다.
     private fun backgroundOf(bitmap: Bitmap, box: Rect): Int {
         val colors = mutableListOf<Int>()
         val pad = 4
@@ -287,5 +378,71 @@ class MangaTranslator(private val lang: String, private val key: String, mode: S
         }
         colors.sortBy { Color.luminance(it) }
         return colors[colors.size / 2]
+    }
+
+    // ---------------- 그 밖의 서비스: 기기가 찾은 위치에 번역만 받아 옵니다 ----------------
+
+    private suspend fun hybridRequest(
+        c: Candidate, bitmap: Bitmap, crop: Rect, items: List<OcrItem>, onBubble: suspend (Bubble) -> Unit
+    ) = withContext(Dispatchers.IO) {
+        val image = encode(bitmap, crop)
+        val prompt = translationPrompt(lang, items, glossary, recent.toList(), hasImage = true)
+        val content = JSONArray()
+            .put(JSONObject().put("type", "text").put("text", prompt))
+            .put(JSONObject().put("type", "image_url")
+                .put("image_url", JSONObject().put("url", "data:image/jpeg;base64,$image")))
+        val body = JSONObject()
+            .put("model", c.model)
+            .put("stream", true)
+            .put("temperature", 0.2)
+            .put("max_tokens", 1500)
+            .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", content)))
+
+        val http = URL(endpoint(c.provider)).openConnection() as HttpURLConnection
+        try {
+            http.requestMethod = "POST"
+            http.connectTimeout = 10000
+            http.readTimeout = 40000
+            http.doOutput = true
+            http.setRequestProperty("Content-Type", "application/json")
+            http.setRequestProperty("Authorization", "Bearer ${keys[c.provider].orEmpty()}")
+            http.setRequestProperty("Accept", "text/event-stream")
+            http.outputStream.use { it.write(body.toString().toByteArray()) }
+            if (http.responseCode != 200) {
+                val error = http.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                throw ApiException(http.responseCode, errorMessage(error))
+            }
+            val extractor = StringArrayExtractor()
+            val raw = StringBuilder()
+            var index = 0
+            var received = 0
+            val reader = http.inputStream.bufferedReader()
+            while (true) {
+                val line = reader.readLine() ?: break
+                if (!line.startsWith("data:")) continue
+                val payload = line.substring(5).trim()
+                if (payload == "[DONE]") break
+                val delta = runCatching {
+                    JSONObject(payload).optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("delta")?.optString("content")
+                }.getOrNull().orEmpty()
+                if (delta.isEmpty()) continue
+                if (raw.length < 3000) raw.append(delta)
+                for (ko in extractor.feed(delta)) {
+                    received++
+                    val text = ko.trim()
+                    val item = items.getOrNull(index)
+                    index++
+                    if (text.isEmpty() || item == null) continue
+                    remember(text)
+                    withContext(Dispatchers.Main) {
+                        onBubble(Bubble(item.box, text, item.glyph, item.vertical, item.background))
+                    }
+                }
+            }
+            if (received == 0 && !Regex("\\[\\s*]").containsMatchIn(raw))
+                throw EmptyResult("응답을 읽지 못했어요 (${c.model}): ${raw.toString().take(100)}")
+        } finally {
+            http.disconnect()
+        }
     }
 }

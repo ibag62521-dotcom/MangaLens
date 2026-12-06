@@ -1,0 +1,70 @@
+package com.example.mangalens
+
+import org.json.JSONArray
+
+// 스트리밍으로 도착하는 JSON 문자열 배열에서, 완성된 문자열을 하나씩 꺼냅니다.
+class StringArrayExtractor {
+    private var started = false
+    private var inString = false
+    private var escaped = false
+    private val current = StringBuilder()
+
+    fun feed(text: String): List<String> {
+        val out = mutableListOf<String>()
+        for (c in text) {
+            if (!started) {
+                if (c == '[') started = true
+                continue
+            }
+            if (!inString) {
+                if (c == '"') { inString = true; current.setLength(0) }
+                continue
+            }
+            if (escaped) { current.append('\\').append(c); escaped = false; continue }
+            when (c) {
+                '\\' -> escaped = true
+                '"' -> {
+                    inString = false
+                    val raw = current.toString()
+                    out.add(runCatching { JSONArray("[\"$raw\"]").getString(0) }.getOrDefault(raw))
+                }
+                else -> current.append(c)
+            }
+        }
+        return out
+    }
+}
+
+/** 글자 인식(OCR)으로 찾은 줄들을 번호 붙여 보내고, 번역 문자열 배열을 받는 프롬프트 */
+fun translationPrompt(
+    lang: String,
+    items: List<OcrItem>,
+    glossary: String,
+    recent: List<String>,
+    hasImage: Boolean
+): String {
+    val source = if (lang == "ja") "Japanese" else "English"
+    val glossaryText = if (glossary.isBlank()) "" else
+        "Glossary (use EXACTLY these Korean names and terms):\n$glossary\n\n"
+    val context = if (recent.isEmpty()) "" else
+        "Earlier lines (keep names and speech style consistent):\n" + recent.joinToString("\n") { "- $it" } + "\n\n"
+    val lines = items.mapIndexed { i, item ->
+        val hint = if (item.furigana.isBlank()) "" else "   [furigana: ${item.furigana}]"
+        "${i + 1}. ${item.source}$hint"
+    }
+    val imageNote = if (hasImage)
+        "The attached image is the full manga page. The OCR lines may be wrong or incomplete: check every line against the image " +
+            "and fix misread characters (the image is the truth). If a line is not dialogue (sound effect, page number, app or browser UI, noise), " +
+            "output an empty string \"\" for it.\n"
+    else "The OCR can contain small mistakes; infer the intended words from context. If a line is clearly noise, output \"\" for it.\n"
+    return "You are an expert $source-to-Korean manga localizer for an official Korean publisher.\n" +
+        "Below are numbered lines from ONE manga page, read by OCR in reading order. $imageNote" +
+        "[furigana] is the reading of kanji in that line - use it to read personal names correctly, " +
+        "and write names the way Korean official releases do (e.g. 昴 [すばる] => 스바루).\n\n" +
+        "Rules:\n" +
+        "- Translate the meaning and feeling, not word by word, in natural colloquial Korean. Keep 반말/존댓말 consistent per speaker.\n" +
+        "- Correct Korean word spacing (띄어쓰기). Keep \"…\", \"!\" and \"?\". Short enough for a speech bubble. No notes.\n" +
+        "- Output ONLY a JSON array of exactly ${items.size} Korean strings in the same order.\n\n" +
+        "Examples: まさかもう… => \"설마 벌써…\" / 早く着きすぎたな… => \"너무 일찍 왔네…\" / えっ… => \"어…?\"\n\n" +
+        glossaryText + context + "Lines:\n" + lines.joinToString("\n")
+}

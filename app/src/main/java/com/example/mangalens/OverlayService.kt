@@ -32,6 +32,7 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.TextView
 import android.widget.Toast
+import java.io.File
 import kotlinx.coroutines.*
 import kotlin.math.abs
 import kotlin.math.sqrt
@@ -47,22 +48,43 @@ class OverlayService : Service() {
     private lateinit var wm: WindowManager
     private var projection: MediaProjection? = null
     private var display: VirtualDisplay? = null
-    private var translator: MangaTranslator? = null
+    companion object {
+        @Volatile var running = false
+        const val ACTION_CONFIG = "com.example.mangalens.CONFIG"
+    }
+
+    private var cloud: MangaTranslator? = null
     private var offline: OfflineTranslator? = null
-    private var mode = "fast"
+    private var offlinePath: String? = null
+    private var scanner: OcrScanner? = null
+    private var scannerLang = ""
+    private var lang = "ja"
+    private var mode = "auto"
+    private var callback: MediaProjection.Callback? = null
+    private var reset = false // 설정이 바뀌었거나 강제 번역을 눌렀을 때
+    private var force = false
+    private var lastStatus = ""
     private var button: TextView? = null
     private val bubbleViews = mutableListOf<View>()
     private val bubbleRects = mutableListOf<Rect>()
     private var reader: ImageReader? = null
     private var frame: Bitmap? = null
     private var loop: Job? = null
+
+    // 이미 번역한 페이지는 저장해 두었다가, 다시 보면 요청 없이 바로 보여줍니다.
+    private class Cached(val lang: String, val sig: IntArray, val bubbles: List<Bubble>)
+    private val cache = ArrayDeque<Cached>()
     private var paused = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent == null) { stopSelf(); return START_NOT_STICKY }
-        if (projection != null) return START_NOT_STICKY // 설정을 바꾸려면 종료 후 다시 시작
+        // 앱에서 설정(모드·키·언어 등)을 바꾸면, 화면 공유를 다시 시작하지 않아도 바로 적용합니다.
+        if (intent.action == ACTION_CONFIG) {
+            if (projection != null) applyConfig(false) else stopSelf()
+            return START_NOT_STICKY
+        }
 
         val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(NotificationChannel("run", "번역 실행 중", NotificationManager.IMPORTANCE_LOW))
@@ -73,30 +95,71 @@ class OverlayService : Service() {
         startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
 
         wm = getSystemService(WindowManager::class.java)
+        // 이미 실행 중인데 화면 공유를 새로 받았다면, 이전 것을 정리하고 새로 시작합니다.
+        if (projection != null) stopCapture()
         @Suppress("DEPRECATION")
         val data = intent.getParcelableExtra<Intent>("data") ?: run { stopSelf(); return START_NOT_STICKY }
         val mp = getSystemService(MediaProjectionManager::class.java)
             .getMediaProjection(intent.getIntExtra("code", Activity.RESULT_CANCELED), data)
             ?: run { stopSelf(); return START_NOT_STICKY }
         projection = mp
-        mp.registerCallback(object : MediaProjection.Callback() {
+        val cb = object : MediaProjection.Callback() {
             override fun onStop() { stopSelf() }
-        }, handler)
+        }
+        callback = cb
+        mp.registerCallback(cb, handler)
 
         val bounds = wm.maximumWindowMetrics.bounds
         display = mp.createVirtualDisplay(
             "mangalens", bounds.width(), bounds.height(), resources.configuration.densityDpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, null, null, handler
         )
-        val lang = intent.getStringExtra("lang") ?: "ja"
-        mode = intent.getStringExtra("mode") ?: "fast"
-        val glossary = intent.getStringExtra("glossary").orEmpty()
-        translator = MangaTranslator(lang, intent.getStringExtra("key").orEmpty(), mode, glossary)
-        intent.getStringExtra("model")?.takeIf { java.io.File(it).exists() }?.let { path ->
-            val local = OfflineTranslator(this, lang, path, glossary)
-            offline = local
-            // 오프라인 모드는 시작할 때 모델을 미리 올려 둡니다. (몇 초~수십 초 걸릴 수 있어요)
-            if (mode == "offline") scope.launch {
+        running = true
+        applyConfig(true)
+        attachReader()
+        addButton()
+        startLoop()
+        return START_NOT_STICKY
+    }
+
+    private fun modelPath(prefs: android.content.SharedPreferences): String? {
+        val big = prefs.getString("omodel", "e2b") == "e4b"
+        val file = File(getExternalFilesDir(null), if (big) "gemma-4-E4B-it.litertlm" else "gemma-4-E2B-it.litertlm")
+        val min = if (big) 3_500_000_000L else 2_400_000_000L
+        return file.takeIf { it.exists() && it.length() > min }?.path
+    }
+
+    // 앱에 저장된 설정을 읽어 번역기를 맞춥니다.
+    private fun applyConfig(first: Boolean) {
+        val prefs = getSharedPreferences("settings", MODE_PRIVATE)
+        lang = prefs.getString("lang", "ja") ?: "ja"
+        mode = prefs.getString("mode", "auto") ?: "auto"
+        val glossary = prefs.getString("glossary", "").orEmpty()
+        val keys = mapOf(
+            "gemini" to prefs.getString("key", "").orEmpty(),
+            "groq" to prefs.getString("key_groq", "").orEmpty(),
+            "mistral" to prefs.getString("key_mistral", "").orEmpty(),
+            "github" to prefs.getString("key_github", "").orEmpty(),
+            "openrouter" to prefs.getString("key_openrouter", "").orEmpty()
+        )
+        (cloud ?: MangaTranslator().also { cloud = it }).update(lang, keys, glossary)
+        if (scanner == null || scannerLang != lang) {
+            scanner?.close()
+            scanner = OcrScanner(lang)
+            scannerLang = lang
+        }
+        val path = modelPath(prefs)
+        if (path != offlinePath) {
+            offline?.close()
+            offline = path?.let { OfflineTranslator(this, it) }
+            offlinePath = path
+        }
+        offline?.let { it.lang = lang; it.glossary = glossary }
+        if (mode != "offline") {
+            offline?.unload() // 온라인으로 바꾸면 모델이 차지하던 램을 돌려줍니다.
+        } else offline?.let { local ->
+            // 오프라인 모드는 모델을 미리 올려 둡니다. (몇 초~수십 초 걸릴 수 있어요)
+            scope.launch {
                 toast("오프라인 모델을 불러오는 중이에요…")
                 try {
                     local.warmUp()
@@ -108,10 +171,32 @@ class OverlayService : Service() {
                 }
             }
         }
-        attachReader()
-        addButton()
-        startLoop()
-        return START_NOT_STICKY
+        cache.clear()
+        clearOverlay()
+        reset = true
+        if (!first) {
+            val name = mapOf("auto" to "자동", "fast" to "빠름", "quality" to "정확", "offline" to "오프라인")[mode]
+            toast("설정을 적용했어요 · 모드: $name")
+        }
+    }
+
+    // 화면 공유를 정리합니다. (설정은 그대로 둡니다)
+    private fun stopCapture() {
+        loop?.cancel()
+        loop = null
+        clearOverlay()
+        button?.let { runCatching { wm.removeView(it) } }
+        button = null
+        display?.release()
+        display = null
+        reader?.close()
+        reader = null
+        frame = null
+        projection?.let { p ->
+            callback?.let { p.unregisterCallback(it) } // 직접 멈출 때는 서비스가 같이 꺼지지 않게 합니다.
+            p.stop()
+        }
+        projection = null
     }
 
     // 화면이 바뀔 때마다 최신 프레임을 저장해 둡니다.
@@ -196,6 +281,14 @@ class OverlayService : Service() {
             var staleCount = 0
             while (isActive) {
                 delay(250)
+                if (reset) {
+                    reset = false
+                    done = null
+                    stable = 0
+                    nextRequest = 0L
+                    staleCount = 0
+                    clearOverlay()
+                }
                 val shot = frame ?: continue
                 val now = signature(shot)
                 val moving = previous?.let { changed(it, now, shot.width, shot.height) } ?: true
@@ -211,17 +304,52 @@ class OverlayService : Service() {
                     continue
                 }
                 stable = if (moving) 0 else stable + 1
-                // 화면이 멈췄고 새 내용일 때만, 무료 한도를 넘지 않는 간격으로 요청합니다.
+                // 화면이 멈췄고 새 내용일 때만 번역합니다.
                 if (stable < 1 || !fresh || SystemClock.elapsedRealtime() < nextRequest) continue
-                val engine = translator ?: continue
-                nextRequest = SystemClock.elapsedRealtime() + 3000
+                val crop = cropRect(shot)
+
+                // 1) 이미 번역한 페이지면 요청 없이 바로 보여줍니다.
+                val hit = cache.firstOrNull { it.lang == lang && !changed(it.sig, now, shot.width, shot.height, 0.03f) }
+                if (hit != null && !force) {
+                    hit.bubbles.forEach { runCatching { addBubble(it) } }
+                    done = now
+                    toast("저장해 둔 번역을 보여줬어요 · 요청 없음")
+                    continue
+                }
+                val engine = cloud ?: continue
+                val forced = force
+                force = false
+                nextRequest = SystemClock.elapsedRealtime() + 2000
                 button?.text = "…"
                 try {
                     val started = SystemClock.elapsedRealtime()
                     var count = 0
-                    val crop = cropRect(shot)
+                    val collected = mutableListOf<Bubble>()
+
+                    // 2) 기기에서 글자를 먼저 찾아 장면을 가늠합니다. (인터넷·요청 사용 없음)
+                    val items: List<OcrItem>? = try {
+                        scanner?.scan(shot, crop)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        toast("글자 인식 실패: ${e.javaClass.simpleName} ${e.message}")
+                        null
+                    }
+                    if (items != null && items.isEmpty() && !forced) {
+                        done = now
+                        toast("글자를 찾지 못해 건너뛰었어요 · 요청 없음\n(버튼을 길게 누르면 강제로 번역해요)")
+                        continue
+                    }
+                    val tier = when (mode) {
+                        "fast" -> Tier.LIGHT
+                        "quality" -> Tier.STRONG
+                        else -> if (items != null) OcrScanner.tierFor(items, lang) else Tier.STRONG
+                    }
+                    val scene = if (mode == "auto") (if (tier == Tier.LIGHT) "단순한 장면" else "복잡한 장면") else ""
+
                     val sink: suspend (Bubble) -> Unit = { bubble ->
                         count++
+                        collected.add(bubble)
                         // 번역하는 사이 화면이 넘어갔다면 중단합니다.
                         val latest = frame
                         if (staleCount < 2 && latest != null && changed(now, signature(latest), shot.width, shot.height, 0.15f)) throw Stale()
@@ -231,28 +359,38 @@ class OverlayService : Service() {
                             toast("표시 오류: ${e.javaClass.simpleName} ${e.message}")
                         }
                     }
+
+                    // 3) 번역: 온라인 모델을 장면에 맞게 고르고, 한도가 다 차면 오프라인으로 넘어갑니다.
                     val local = offline
                     var label = ""
-                    if (local != null && (mode == "offline" || engine.nextAvailable() > SystemClock.elapsedRealtime())) {
+                    val useOffline = mode == "offline" ||
+                        (local != null && (!engine.hasUsable() || engine.nextAvailable() > SystemClock.elapsedRealtime()))
+                    if (useOffline) {
+                        if (local == null) throw ApiException(404, "오프라인 모델이 없어요. 앱에서 먼저 받아 주세요")
                         label = "오프라인(Gemma 4)"
-                        local.translate(shot, crop, sink)
+                        local.translate(items.orEmpty(), sink)
                     } else {
                         try {
-                            engine.translate(shot, crop, sink)
+                            engine.translate(shot, crop, items.orEmpty(), tier, sink)
                             label = engine.lastModel
                         } catch (e: ApiException) {
-                            if (e.code == 429 && local != null) {
+                            if ((e.code == 429 || e.code == 401) && local != null && !items.isNullOrEmpty()) {
                                 toast("무료 한도를 다 써서 오프라인 번역으로 바꿉니다")
                                 clearOverlay()
+                                collected.clear()
                                 count = 0
                                 label = "오프라인(Gemma 4)"
-                                local.translate(shot, crop, sink)
+                                local.translate(items, sink)
                             } else throw e
                         }
                     }
                     done = now
                     staleCount = 0
-                    toast("$label · 말풍선 ${count}개 · ${(SystemClock.elapsedRealtime() - started) / 100 / 10.0}초")
+                    if (collected.isNotEmpty()) {
+                        cache.addFirst(Cached(lang, now, collected.toList()))
+                        while (cache.size > 6) cache.removeLast()
+                    }
+                    toast("$label · ${if (scene.isEmpty()) "" else "$scene · "}말풍선 ${count}개 · ${(SystemClock.elapsedRealtime() - started) / 100 / 10.0}초")
                 } catch (e: Stale) {
                     staleCount++
                     if (staleCount >= 2) toast("화면이 계속 바뀌는 것으로 보여 변화 감지를 잠시 끕니다")
@@ -265,21 +403,29 @@ class OverlayService : Service() {
                     when (e.code) {
                         429 -> {
                             val wait = ((engine.nextAvailable() - SystemClock.elapsedRealtime()) / 60000).coerceAtLeast(1)
-                            toast("모든 무료 모델의 한도를 사용했어요. 약 ${wait / 60}시간 ${wait % 60}분 뒤 자동으로 이어갑니다")
-                            nextRequest = maxOf(engine.nextAvailable(), SystemClock.elapsedRealtime() + 20000)
+                            toast(if (wait > 100000) "지금 쓸 수 있는 모델이 없어요" else
+                                "모든 무료 모델의 한도를 사용했어요. 약 ${wait / 60}시간 ${wait % 60}분 뒤 자동으로 이어갑니다")
+                            nextRequest = minOf(engine.nextAvailable(), SystemClock.elapsedRealtime() + 600000)
+                                .coerceAtLeast(SystemClock.elapsedRealtime() + 20000)
                         }
-                        400, 401, 403 -> toast("API 키를 확인해 주세요: ${e.message}")
-                        else -> toast("번역 서버 오류 ${e.code}: ${e.message}")
+                        401, 404 -> {
+                            toast(e.message ?: "설정을 확인해 주세요")
+                            setPaused(true)
+                        }
+                        else -> {
+                            toast("번역 서버 오류 ${e.code}: ${e.message}")
+                            nextRequest = SystemClock.elapsedRealtime() + 15000
+                        }
                     }
-                    // 같은 오류로 한도를 낭비하지 않도록 멈춥니다. 버튼을 누르면 다시 시도합니다.
-                    if (e.code in listOf(400, 401, 403)) {
-                        setPaused(true)
-                    } else if (e.code != 429) nextRequest = SystemClock.elapsedRealtime() + 15000
                 } catch (e: Exception) {
                     toast("번역 실패: ${e.javaClass.simpleName} ${e.message}")
                     nextRequest = SystemClock.elapsedRealtime() + 15000
+                } finally {
+                    // 키 오류 같은 알림은 결과 메시지와 함께 보여줍니다.
+                    val notes = engine.takeNotices()
+                    if (notes.isNotEmpty()) toast(notes.joinToString("\n") + "\n" + lastStatus)
+                    button?.text = if (paused) "▶" else "Ⅱ"
                 }
-                button?.text = if (paused) "▶" else "Ⅱ"
             }
         }
     }
@@ -322,10 +468,12 @@ class OverlayService : Service() {
         var startX = 0
         var startY = 0
         var moved = false
+        var downAt = 0L
         view.setOnTouchListener { _, e ->
             when (e.action) {
                 MotionEvent.ACTION_DOWN -> {
                     downX = e.rawX; downY = e.rawY; startX = lp.x; startY = lp.y; moved = false
+                    downAt = SystemClock.elapsedRealtime()
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val mx = e.rawX - downX
@@ -337,7 +485,15 @@ class OverlayService : Service() {
                         wm.updateViewLayout(view, lp)
                     }
                 }
-                MotionEvent.ACTION_UP -> if (!moved) setPaused(!paused)
+                MotionEvent.ACTION_UP -> if (!moved) {
+                    if (SystemClock.elapsedRealtime() - downAt > 600) {
+                        // 길게 누르면 이 장면을 강제로 번역합니다. (글자를 못 찾은 장면용)
+                        force = true
+                        reset = true
+                        if (paused) setPaused(false)
+                        toast("이 장면을 강제로 번역해요")
+                    } else setPaused(!paused)
+                }
             }
             true
         }
@@ -425,6 +581,7 @@ class OverlayService : Service() {
     }
 
     private fun toast(s: String) {
+        lastStatus = s
         handler.removeCallbacks(hideChip)
         val view = chip ?: TextView(this).apply {
             textSize = 12f
@@ -454,15 +611,13 @@ class OverlayService : Service() {
     }
 
     override fun onDestroy() {
+        running = false
         scope.cancel()
-        if (projection != null) {
-            clearOverlay()
-            button?.let { wm.removeView(it) }
-        }
-        display?.release()
-        projection?.stop()
-        projection = null
-        reader?.close()
+        if (projection != null) stopCapture()
+        handler.removeCallbacks(hideChip)
+        chip?.let { runCatching { wm.removeView(it) } }
+        chip = null
+        scanner?.close()
         offline?.close()
         super.onDestroy()
     }
