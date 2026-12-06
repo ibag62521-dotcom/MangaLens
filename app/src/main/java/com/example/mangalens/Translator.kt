@@ -143,13 +143,14 @@ class MangaTranslator {
     fun nextAvailable(): Long =
         CANDIDATES.filter { usable(it) }.minOfOrNull { blockedUntil[it.id] ?: 0L } ?: Long.MAX_VALUE
 
-    suspend fun translate(bitmap: Bitmap, crop: Rect, items: List<OcrItem>, tier: Tier, onBubble: suspend (Bubble) -> Unit, hybridOnly: Boolean = false) {
+    suspend fun translate(bitmap: Bitmap, crop: Rect, itemsOf: suspend () -> List<OcrItem>, tier: Tier, onBubble: suspend (Bubble) -> Unit, hybridOnly: Boolean = false) {
         val order = (if (tier == Tier.LIGHT) LIGHT_ORDER else STRONG_ORDER).mapNotNull { id -> CANDIDATES.firstOrNull { it.id == id } }
         var tried = false
         var empty: EmptyResult? = null
         for (c in order) {
             if (!usable(c)) continue
             if ((blockedUntil[c.id] ?: 0L) > SystemClock.elapsedRealtime()) continue
+            val items = if (c.provider == "gemini") emptyList() else itemsOf()
             if (c.provider != "gemini" && items.isEmpty()) continue
             if (hybridOnly && c.provider == "gemini") continue // 빠뜨린 글자만 다시 번역할 때는 위치를 이미 알고 있습니다 // 위치를 모르면 Gemini만 가능
             tried = true
@@ -238,6 +239,18 @@ class MangaTranslator {
     }
 
     // 상태 표시줄·내비게이션 바를 잘라내고 긴 변 1152px로 줄여 JPEG로 만듭니다.
+    // 서버 연결을 미리 열어 두면 첫 요청의 연결 시간이 줄어듭니다. (실패해도 무시)
+    suspend fun warmUp() = withContext(Dispatchers.IO) {
+        runCatching {
+            val http = URL("https://generativelanguage.googleapis.com/").openConnection() as HttpURLConnection
+            http.requestMethod = "HEAD"
+            http.connectTimeout = 4000
+            http.readTimeout = 4000
+            http.responseCode
+            http.disconnect()
+        }
+    }
+
     private fun encode(bitmap: Bitmap, crop: Rect): String {
         val region = Bitmap.createBitmap(bitmap, crop.left, crop.top, crop.width(), crop.height())
         val ratio = 1152f / maxOf(region.width, region.height)

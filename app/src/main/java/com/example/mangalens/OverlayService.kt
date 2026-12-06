@@ -171,6 +171,7 @@ class OverlayService : Service() {
                 }
             }
         }
+        scope.launch { cloud?.warmUp() }
         cache.clear()
         clearOverlay()
         reset = true
@@ -326,20 +327,32 @@ class OverlayService : Service() {
                     var count = 0
                     val collected = mutableListOf<Bubble>()
 
-                    // 2) 기기에서 글자를 먼저 찾아 장면을 가늠합니다. (인터넷·요청 사용 없음)
-                    val items: List<OcrItem>? = try {
-                        scanner?.scan(shot, crop)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        toast("글자 인식 실패: ${e.javaClass.simpleName} ${e.message}")
-                        null
+                    // 2) 기기에서 글자를 찾습니다. 빠름·정확 모드는 글자 인식과 번역 요청을 동시에 시작해 시간을 줄입니다.
+                    //    자동 모드는 글자 인식 결과로 빈 페이지를 건너뛰고 모델을 고르기 때문에 먼저 합니다.
+                    val local = offline
+                    val useOffline = mode == "offline" ||
+                        (local != null && (!engine.hasUsable() || engine.nextAvailable() > SystemClock.elapsedRealtime()))
+                    val parallel = !useOffline && (mode == "fast" || mode == "quality")
+                    val ocrJob = scope.async {
+                        try {
+                            scanner?.scan(shot, crop)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            toast("글자 인식 실패: ${e.javaClass.simpleName} ${e.message}")
+                            null
+                        }
                     }
-                    if (items != null && items.isEmpty() && !forced) {
-                        done = now
-                        toast("글자를 찾지 못해 건너뛰었어요 · 요청 없음\n(버튼을 길게 누르면 강제로 번역해요)")
-                        continue
+                    var items: List<OcrItem>? = null
+                    if (!parallel) {
+                        items = ocrJob.await()
+                        if (items != null && items.isEmpty() && !forced) {
+                            done = now
+                            toast("글자를 찾지 못해 건너뛰었어요 · 요청 없음\n(버튼을 길게 누르면 강제로 번역해요)")
+                            continue
+                        }
                     }
+                    val itemsOf: suspend () -> List<OcrItem> = { ocrJob.await().orEmpty() }
                     val tier = when (mode) {
                         "fast" -> Tier.LIGHT
                         "quality" -> Tier.STRONG
@@ -361,32 +374,32 @@ class OverlayService : Service() {
                     }
 
                     // 3) 번역: 온라인 모델을 장면에 맞게 고르고, 한도가 다 차면 오프라인으로 넘어갑니다.
-                    val local = offline
                     var label = ""
-                    val useOffline = mode == "offline" ||
-                        (local != null && (!engine.hasUsable() || engine.nextAvailable() > SystemClock.elapsedRealtime()))
                     if (useOffline) {
                         if (local == null) throw ApiException(404, "오프라인 모델이 없어요. 앱에서 먼저 받아 주세요")
                         label = "오프라인(Gemma 4)"
-                        local.translate(items.orEmpty(), sink)
+                        local.translate(ocrJob.await().orEmpty(), sink)
                     } else {
                         try {
-                            engine.translate(shot, crop, items.orEmpty(), tier, sink)
+                            engine.translate(shot, crop, itemsOf, tier, sink)
                             label = engine.lastModel
                         } catch (e: ApiException) {
-                            if ((e.code == 429 || e.code == 401) && local != null && !items.isNullOrEmpty()) {
+                            val fallback = if (parallel) ocrJob.await() else items
+                            if ((e.code == 429 || e.code == 401) && local != null && !fallback.isNullOrEmpty()) {
                                 toast("무료 한도를 다 써서 오프라인 번역으로 바꿉니다")
                                 clearOverlay()
                                 collected.clear()
                                 count = 0
                                 label = "오프라인(Gemma 4)"
-                                local.translate(items, sink)
+                                local.translate(fallback, sink)
                             } else throw e
                         }
                     }
                     // 4) 모델이 빠뜨린 글자가 없는지 기기가 찾은 글자와 대조해, 빠진 곳만 다시 번역합니다.
-                    if (items != null && label != "오프라인(Gemma 4)" && collected.isNotEmpty()) {
-                        val missing = items.filter { item ->
+                    if (parallel) items = ocrJob.await()
+                    val ready = items
+                    if (ready != null && label != "오프라인(Gemma 4)" && collected.isNotEmpty()) {
+                        val missing = ready.filter { item ->
                             val area = item.box.width().toLong() * item.box.height()
                             collected.none { b ->
                                 val r = Rect(item.box)
@@ -396,7 +409,7 @@ class OverlayService : Service() {
                         if (missing.isNotEmpty()) {
                             try {
                                 try {
-                                    engine.translate(shot, crop, missing, Tier.STRONG, sink, hybridOnly = true)
+                                    engine.translate(shot, crop, { missing }, Tier.STRONG, sink, hybridOnly = true)
                                 } catch (e: ApiException) {
                                     if (local != null) local.translate(missing, sink) else throw e
                                 }
