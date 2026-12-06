@@ -384,6 +384,31 @@ class OverlayService : Service() {
                             } else throw e
                         }
                     }
+                    // 4) 모델이 빠뜨린 글자가 없는지 기기가 찾은 글자와 대조해, 빠진 곳만 다시 번역합니다.
+                    if (items != null && label != "오프라인(Gemma 4)" && collected.isNotEmpty()) {
+                        val missing = items.filter { item ->
+                            val area = item.box.width().toLong() * item.box.height()
+                            collected.none { b ->
+                                val r = Rect(item.box)
+                                r.intersect(b.box) && r.width().toLong() * r.height() > 0.25 * minOf(area, b.box.width().toLong() * b.box.height())
+                            }
+                        }
+                        if (missing.isNotEmpty()) {
+                            try {
+                                try {
+                                    engine.translate(shot, crop, missing, Tier.STRONG, sink, hybridOnly = true)
+                                } catch (e: ApiException) {
+                                    if (local != null) local.translate(missing, sink) else throw e
+                                }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Stale) {
+                                throw e
+                            } catch (e: Exception) {
+                                // 보충 번역이 안 되어도 이미 번역한 부분은 그대로 둡니다.
+                            }
+                        }
+                    }
                     done = now
                     staleCount = 0
                     if (collected.isNotEmpty()) {
