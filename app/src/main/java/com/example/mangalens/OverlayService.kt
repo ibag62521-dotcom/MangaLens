@@ -118,11 +118,19 @@ class OverlayService : Service() {
         frame = null
     }
 
-    // 화면을 작은 흑백 격자로 줄여 비교용으로 만듭니다.
+    // 화면을 반씩 줄여 가며 평균을 내서 작은 흑백 격자로 만듭니다. (일부 픽셀만 뽑으면 글자 때문에 흔들려요)
     private fun signature(bitmap: Bitmap): IntArray {
-        val small = Bitmap.createScaledBitmap(bitmap, COLS, ROWS, true)
+        var current = bitmap
+        while (current.width >= COLS * 2 && current.height >= ROWS * 2) {
+            val next = Bitmap.createScaledBitmap(current, current.width / 2, current.height / 2, true)
+            if (current !== bitmap) current.recycle()
+            current = next
+        }
+        val small = Bitmap.createScaledBitmap(current, COLS, ROWS, true)
+        if (current !== bitmap) current.recycle()
         val pixels = IntArray(COLS * ROWS)
         small.getPixels(pixels, 0, COLS, 0, 0, COLS, ROWS)
+        if (small !== bitmap) small.recycle()
         return IntArray(pixels.size) {
             val c = pixels[it]
             (Color.red(c) + Color.green(c) + Color.blue(c)) / 3
@@ -130,7 +138,7 @@ class OverlayService : Service() {
     }
 
     // 상태 표시줄, 떠 있는 버튼, 번역 말풍선이 있는 칸은 비교에서 뺍니다.
-    private fun changed(a: IntArray, b: IntArray, width: Int, height: Int): Boolean {
+    private fun changed(a: IntArray, b: IntArray, width: Int, height: Int, ratio: Float = 0.02f): Boolean {
         val ignored = bubbleRects + listOfNotNull(buttonRect()) +
             (if (chip != null) listOf(Rect(0, 0, 100000, dp(90))) else emptyList())
         var total = 0
@@ -139,9 +147,9 @@ class OverlayService : Service() {
             val cell = Rect(col * width / COLS, row * height / ROWS, (col + 1) * width / COLS, (row + 1) * height / ROWS)
             if (ignored.any { Rect.intersects(it, cell) }) continue
             total++
-            if (abs(a[row * COLS + col] - b[row * COLS + col]) > 18) different++
+            if (abs(a[row * COLS + col] - b[row * COLS + col]) > 24) different++
         }
-        return total > 0 && different > total * 0.02f
+        return total > 0 && different > total * ratio
     }
 
     private fun buttonRect(): Rect? {
@@ -163,7 +171,9 @@ class OverlayService : Service() {
                 val now = signature(shot)
                 val moving = previous?.let { changed(it, now, shot.width, shot.height) } ?: true
                 previous = now
-                val fresh = done?.let { changed(it, now, shot.width, shot.height) } ?: true
+                // 페이지가 넘어가면 대부분의 칸이 바뀝니다. 고해상도 로딩 같은 작은 변화는 같은 페이지로 봅니다.
+                val fresh = done?.let { changed(it, now, shot.width, shot.height, 0.15f) } ?: true
+                if (!fresh) done = now
                 // 화면이 넘어가면 이전 번역을 바로 지웁니다.
                 if (fresh && bubbleViews.isNotEmpty()) {
                     clearOverlay()
@@ -184,7 +194,7 @@ class OverlayService : Service() {
                         count++
                         // 번역하는 사이 화면이 넘어갔다면 중단합니다.
                         val latest = frame
-                        if (staleCount < 2 && latest != null && changed(now, signature(latest), shot.width, shot.height)) throw Stale()
+                        if (staleCount < 2 && latest != null && changed(now, signature(latest), shot.width, shot.height, 0.15f)) throw Stale()
                         try {
                             addBubble(bubble)
                         } catch (e: Exception) {

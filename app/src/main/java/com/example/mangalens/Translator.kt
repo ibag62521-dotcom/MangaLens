@@ -64,6 +64,7 @@ class MangaTranslator(private val lang: String, private val key: String, mode: S
     private val models = if (mode == "quality") QUALITY else FAST
     private val blockedUntil = HashMap<String, Long>()
     private val missing = HashSet<String>()
+    private val plain = HashSet<String>() // thinkingConfig를 못 쓰는 모델
     private val recent = ArrayDeque<String>()
     var lastModel = ""
         private set
@@ -80,7 +81,15 @@ class MangaTranslator(private val lang: String, private val key: String, mode: S
             if (model in missing) continue
             if ((blockedUntil[model] ?: 0L) > SystemClock.elapsedRealtime()) continue
             try {
-                request(model, bitmap, onBubble)
+                try {
+                    request(model, bitmap, onBubble, model !in plain)
+                } catch (e: ApiException) {
+                    // 생각 수준 설정을 모르는 모델이면 설정 없이 다시 보냅니다.
+                    if (e.code == 400 && model !in plain && e.message.orEmpty().contains("thinking", true)) {
+                        plain.add(model)
+                        request(model, bitmap, onBubble, false)
+                    } else throw e
+                }
                 lastModel = model
                 return
             } catch (e: ApiException) {
@@ -144,7 +153,7 @@ class MangaTranslator(private val lang: String, private val key: String, mode: S
         """.trimIndent()
     }
 
-    private suspend fun request(model: String, bitmap: Bitmap, onBubble: suspend (Bubble) -> Unit) =
+    private suspend fun request(model: String, bitmap: Bitmap, onBubble: suspend (Bubble) -> Unit, fast: Boolean) =
         withContext(Dispatchers.IO) {
             // 긴 변 1280px로 줄여 전송·처리 시간을 줄입니다. 좌표는 0~1000 비율이라 영향 없습니다.
             val ratio = 1280f / maxOf(bitmap.width, bitmap.height)
@@ -161,7 +170,10 @@ class MangaTranslator(private val lang: String, private val key: String, mode: S
                 .put(JSONObject().put("text", prompt()))
             val body = JSONObject()
                 .put("contents", JSONArray().put(JSONObject().put("parts", parts)))
-                .put("generationConfig", JSONObject().put("responseMimeType", "application/json"))
+                .put("generationConfig", JSONObject().put("responseMimeType", "application/json").apply {
+                    // 번역에는 깊은 추론이 필요 없으니 생각 시간을 최소로 해서 빠르게 받습니다.
+                    if (fast) put("thinkingConfig", JSONObject().put("thinkingLevel", "minimal"))
+                })
 
             val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:streamGenerateContent?alt=sse")
             val http = url.openConnection() as HttpURLConnection
@@ -200,7 +212,7 @@ class MangaTranslator(private val lang: String, private val key: String, mode: S
                         if (emitted.any { overlapsMostly(it, bubble) }) continue
                         emitted.add(bubble)
                         recent.addLast(bubble.text)
-                        if (recent.size > 12) recent.removeFirst()
+                        if (recent.size > 8) recent.removeFirst()
                         withContext(Dispatchers.Main) { onBubble(bubble) }
                     }
                 }
