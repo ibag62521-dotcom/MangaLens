@@ -155,6 +155,7 @@ class OverlayService : Service() {
             var done: IntArray? = null
             var stable = 0
             var nextRequest = 0L
+            var staleCount = 0
             while (isActive) {
                 delay(250)
                 val shot = frame ?: continue
@@ -179,11 +180,18 @@ class OverlayService : Service() {
                     engine.translate(shot) { bubble ->
                         // 번역하는 사이 화면이 넘어갔다면 중단합니다.
                         val latest = frame
-                        if (latest != null && changed(now, signature(latest), shot.width, shot.height)) throw Stale()
-                        addBubble(bubble)
+                        if (staleCount < 2 && latest != null && changed(now, signature(latest), shot.width, shot.height)) throw Stale()
+                        try {
+                            addBubble(bubble)
+                        } catch (e: Exception) {
+                            toast("표시 오류: ${e.javaClass.simpleName} ${e.message}")
+                        }
                     }
                     done = now
+                    staleCount = 0
                 } catch (e: Stale) {
+                    staleCount++
+                    if (staleCount >= 2) toast("화면이 계속 바뀌는 것으로 보여 변화 감지를 잠시 끕니다")
                     clearOverlay()
                     done = null
                     nextRequest = SystemClock.elapsedRealtime() + 1000
@@ -203,7 +211,7 @@ class OverlayService : Service() {
                         setPaused(true)
                     } else if (e.code != 429) nextRequest = SystemClock.elapsedRealtime() + 15000
                 } catch (e: Exception) {
-                    toast("번역 실패: ${e.message}")
+                    toast("번역 실패: ${e.javaClass.simpleName} ${e.message}")
                     nextRequest = SystemClock.elapsedRealtime() + 15000
                 }
                 button?.text = if (paused) "▶" else "Ⅱ"

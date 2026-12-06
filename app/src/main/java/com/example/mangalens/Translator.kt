@@ -18,6 +18,8 @@ data class Bubble(val box: Rect, val text: String, val glyph: Int, val vertical:
 
 class ApiException(val code: Int, message: String) : Exception(message)
 
+class EmptyResult(message: String) : Exception(message)
+
 // 빠름: 한도가 넉넉한 가벼운 모델 먼저 / 정확: 성능 좋은 모델 먼저. 한도에 걸리면 다음 모델로 넘어갑니다.
 private val FAST = listOf(
     "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash", "gemini-3-flash-preview"
@@ -173,14 +175,20 @@ class MangaTranslator(private val lang: String, private val key: String, mode: S
                 }
                 val extractor = ObjectExtractor()
                 val emitted = mutableListOf<Bubble>()
+                val raw = StringBuilder()
+                var reason = ""
                 val reader = http.inputStream.bufferedReader()
                 while (true) {
                     val line = reader.readLine() ?: break
                     if (!line.startsWith("data:")) continue
                     val chunk = runCatching { JSONObject(line.substring(5).trim()) }.getOrNull() ?: continue
-                    val pieces = chunk.optJSONArray("candidates")?.optJSONObject(0)
-                        ?.optJSONObject("content")?.optJSONArray("parts") ?: continue
+                    chunk.optJSONObject("promptFeedback")?.optString("blockReason")?.takeIf { it.isNotEmpty() }
+                        ?.let { reason = it }
+                    val candidate = chunk.optJSONArray("candidates")?.optJSONObject(0)
+                    candidate?.optString("finishReason")?.takeIf { it.isNotEmpty() && it != "STOP" }?.let { reason = it }
+                    val pieces = candidate?.optJSONObject("content")?.optJSONArray("parts") ?: continue
                     val text = (0 until pieces.length()).joinToString("") { pieces.getJSONObject(it).optString("text") }
+                    if (raw.length < 3000) raw.append(text)
                     for (raw in extractor.feed(text)) {
                         val bubble = parse(raw, bitmap) ?: continue
                         if (emitted.any { overlapsMostly(it, bubble) }) continue
@@ -189,6 +197,13 @@ class MangaTranslator(private val lang: String, private val key: String, mode: S
                         if (recent.size > 12) recent.removeFirst()
                         withContext(Dispatchers.Main) { onBubble(bubble) }
                     }
+                }
+                // 아무것도 못 얻었는데 빈 배열도 아니면 이유를 알려 줍니다.
+                if (emitted.isEmpty()) {
+                    val body = raw.toString().trim()
+                    if (body.isEmpty()) throw EmptyResult("응답이 비었어요 ($model${if (reason.isEmpty()) "" else ", $reason"})")
+                    if (!Regex("\\[\\s*]").containsMatchIn(body))
+                        throw EmptyResult("응답을 읽지 못했어요 ($model): ${body.take(100)}")
                 }
             } finally {
                 http.disconnect()
@@ -205,8 +220,8 @@ class MangaTranslator(private val lang: String, private val key: String, mode: S
 
     private fun parse(raw: String, bitmap: Bitmap): Bubble? {
         val item = runCatching { JSONObject(raw) }.getOrNull() ?: return null
-        val b = item.optJSONArray("b") ?: return null
-        val ko = item.optString("t").trim()
+        val b = item.optJSONArray("b") ?: item.optJSONArray("box_2d") ?: return null
+        val ko = item.optString("t").ifEmpty { item.optString("ko") }.trim()
         val w = bitmap.width
         val h = bitmap.height
         val box = Rect(
