@@ -226,7 +226,8 @@ class OverlayService : Service() {
                 } catch (e: ApiException) {
                     when (e.code) {
                         429 -> {
-                            toast("모든 무료 모델의 한도를 사용했어요. 풀리면 자동으로 이어갑니다")
+                            val wait = ((engine.nextAvailable() - SystemClock.elapsedRealtime()) / 60000).coerceAtLeast(1)
+                            toast("모든 무료 모델의 한도를 사용했어요. 약 ${wait / 60}시간 ${wait % 60}분 뒤 자동으로 이어갑니다")
                             nextRequest = maxOf(engine.nextAvailable(), SystemClock.elapsedRealtime() + 20000)
                         }
                         400, 401, 403 -> toast("API 키를 확인해 주세요: ${e.message}")

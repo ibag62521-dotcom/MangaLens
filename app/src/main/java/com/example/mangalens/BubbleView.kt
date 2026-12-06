@@ -35,11 +35,13 @@ class BubbleView(context: Context, private val bubble: Bubble) : View(context) {
 
     init {
         val minSize = context.dp(8).toFloat()
-        val maxSize = maxOf(bubble.glyph * 1.05f, minSize)
+        // 한글은 가나보다 꽉 차 보이므로 원문보다 약간 작게, 그리고 만화 글자 크기의 상식적인 한계(화면 폭의 5%)를 넘지 않게 합니다.
+        val ceiling = context.resources.displayMetrics.widthPixels * 0.05f
+        val maxSize = maxOf(minOf(bubble.glyph * 0.9f, ceiling), minSize)
         // 원문 글자 영역에 살짝 여유를 둬서 원문이 삐져나오지 않게 합니다.
         val w0 = bubble.box.width() + context.dp(4)
         val h0 = bubble.box.height() + context.dp(4)
-        stacked = bubble.vertical && h0 > w0 * 1.3f
+        stacked = bubble.vertical
         if (stacked) layoutStacked(w0, h0, minSize, maxSize) else layoutFlow(w0, h0, minSize, maxSize)
     }
 

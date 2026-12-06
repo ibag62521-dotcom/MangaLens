@@ -96,7 +96,7 @@ class MangaTranslator(private val lang: String, private val key: String, mode: S
                 when {
                     e.code == 429 -> {
                         val daily = e.message.orEmpty().contains("day", ignoreCase = true)
-                        blockedUntil[model] = SystemClock.elapsedRealtime() + if (daily) 6 * 3600_000L else 65_000L
+                        blockedUntil[model] = SystemClock.elapsedRealtime() + if (daily) untilPacificMidnight() else 65_000L
                         limited = e
                     }
                     e.code == 404 || (e.code == 400 && !e.message.orEmpty().contains("key", true)) -> {
@@ -118,6 +118,14 @@ class MangaTranslator(private val lang: String, private val key: String, mode: S
         if (empty != null && limited == null) throw empty
         throw if (limited != null) ApiException(429, "모든 무료 모델의 한도를 사용했어요")
         else ApiException(429, "사용할 수 있는 모델이 없어요")
+    }
+
+    // 하루 한도는 미국 태평양 시간 자정에 초기화됩니다. (한국 시간으로 겨울 오후 5시, 여름 오후 4시)
+    private fun untilPacificMidnight(): Long {
+        val zone = java.time.ZoneId.of("America/Los_Angeles")
+        val now = java.time.ZonedDateTime.now(zone)
+        val reset = now.toLocalDate().plusDays(1).atStartOfDay(zone)
+        return java.time.Duration.between(now, reset).toMillis() + 60_000L
     }
 
     private fun prompt(): String {
@@ -253,7 +261,8 @@ class MangaTranslator(private val lang: String, private val key: String, mode: S
             crop.left + (b.optInt(3) * w / 1000).coerceIn(0, w), crop.top + (b.optInt(2) * h / 1000).coerceIn(0, h)
         )
         if (ko.isEmpty() || box.width() < 8 || box.height() < 8) return null
-        val vertical = item.optInt("v", 0) == 1
+        // 일본어에서 모델이 세로쓰기 표시를 빠뜨려도, 폭보다 훨씬 길쭉한 영역은 세로쓰기로 봅니다.
+        val vertical = lang == "ja" && (item.optInt("v", 0) == 1 || box.height() > box.width() * 1.4f)
         val lines = item.optInt("n", 1).coerceIn(1, 12)
         // 글자 한 칸 크기 = (세로쓰기면 가로폭, 아니면 세로높이) ÷ 줄 수
         val glyph = ((if (vertical) box.width() else box.height()) / lines).coerceIn(10, bitmap.height / 10)
