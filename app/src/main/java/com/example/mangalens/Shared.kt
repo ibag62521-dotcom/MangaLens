@@ -59,8 +59,8 @@ fun translationPrompt(
     else "The OCR can contain small mistakes; infer the intended words from context. If a line is clearly noise, output \"\" for it.\n"
     return "You are an expert $source-to-Korean manga localizer for an official Korean publisher.\n" +
         "Below are numbered lines from ONE manga page, read by OCR in reading order. $imageNote" +
-        "[furigana] is the reading of kanji in that line - use it to read personal names correctly, " +
-        "and write names the way Korean official releases do (e.g. 昴 [すばる] => 스바루).\n\n" +
+        "[furigana] is the reading of kanji in that line. Read ALL of it in order and never drop a syllable " +
+        "(e.g. 薫子 [かおるこ] => 카오루코, NOT 카오코; 昴 [すばる] => 스바루). Write personal names the way official Korean releases do.\n\n" +
         "Rules:\n" +
         "- Translate the meaning and feeling, not word by word, in natural colloquial Korean. Keep 반말/존댓말 consistent per speaker.\n" +
         "- Correct Korean word spacing (띄어쓰기). Keep \"…\", \"!\" and \"?\". Short enough for a speech bubble. No notes.\n" +
@@ -79,7 +79,7 @@ fun checkedPrompt(lang: String, items: List<OcrItem>, glossary: String, recent: 
         "- Output ONLY a JSON array of objects, one per numbered line, in order: " +
             "{\"i\": line number, \"s\": the original text AS YOU READ IT IN THE IMAGE (corrected), \"t\": Korean translation}.\n" +
             "- First read the line in the image and fix OCR mistakes in \"s\", then translate that corrected text into \"t\". " +
-            "Never leave Japanese or English in \"t\". Never merge, split or reorder lines; use \"t\": \"\" for noise."
+            "Optionally add \"k\": personal names in that line as \"原文=한글;原文=한글\". Never leave Japanese or English in \"t\". Never merge, split or reorder lines; use \"t\": \"\" for noise."
     ) + "Lines:\n" + lines
 }
 

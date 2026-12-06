@@ -114,12 +114,14 @@ class MangaTranslator {
     private val badKey = HashSet<String>()
     private val plain = HashSet<String>() // thinkingConfig를 못 쓰는 Gemini 모델
     private val recent = ArrayDeque<String>()
+    private val learned = LinkedHashMap<String, String>() // 앞 페이지에서 알아낸 인물 이름 (원문=한글)
     private val notices = ArrayDeque<String>()
     var lastModel = ""
         private set
 
     fun update(lang: String, keys: Map<String, String>, glossary: String) {
         if (keys != this.keys) badKey.clear() // 키를 바꿨으면 다시 시도합니다.
+        if (lang != this.lang) learned.clear()
         this.lang = lang
         this.keys = keys
         this.glossary = glossary
@@ -208,6 +210,28 @@ class MangaTranslator {
         return java.time.Duration.between(now, reset).toMillis() + 60_000L
     }
 
+    private fun fullGlossary(): String {
+        val auto = learned.entries.joinToString("\n") { "${it.key}=${it.value}" }
+        return listOf(glossary.trim(), auto).filter { it.isNotEmpty() }.joinToString("\n")
+    }
+
+    // 모델이 알려 준 인물 이름("薫子=카오루코;昴=스바루")을 기억해 다음 페이지에서도 같은 이름을 쓰게 합니다.
+    private fun learn(k: String) {
+        k.split(';', '\n').forEach { pair ->
+            val p = pair.split('=', limit = 2)
+            if (p.size == 2) {
+                val src = p[0].trim()
+                val ko = p[1].trim()
+                val ok = if (lang == "ja") src.length in 1..12 && hasSourceScript(src) else src.length in 2..16
+                if (ok && ko.length in 1..16 && !glossary.contains(src)) {
+                    learned.remove(src)
+                    learned[src] = ko
+                    while (learned.size > 40) learned.remove(learned.keys.first())
+                }
+            }
+        }
+    }
+
     private fun remember(text: String) {
         recent.addLast(text)
         if (recent.size > 8) recent.removeFirst()
@@ -243,8 +267,8 @@ class MangaTranslator {
         val context = if (recent.isEmpty()) "" else
             "\nEarlier lines from this story (keep names, speech style and terms consistent):\n" +
                 recent.joinToString("\n") { "- $it" }
-        val names = if (glossary.isBlank()) "" else
-            "\nGlossary - always use EXACTLY these Korean names and terms:\n$glossary\n"
+        val names = if (fullGlossary().isBlank()) "" else
+            "\nGlossary - always use EXACTLY these Korean names and terms:\n${fullGlossary()}\n"
         return """
             You are a professional manga localizer. Translate this $source manga page (a phone screenshot) into Korean,
             in the natural style of official Korean manga releases.
@@ -267,14 +291,16 @@ class MangaTranslator {
             - Always use correct Korean word spacing (띄어쓰기), including in vertical bubbles. Never run words together.
             - Output the items in reading order as you scan the page: top to bottom, and right to left within the same row.
               Start writing the first bubble as soon as you find it.
-            - Use furigana to read kanji names correctly. Write each personal name the way official Korean releases do
-              (e.g. 昴 with すばる => 스바루) and keep it identical on every page.
+            - Personal names: furigana is printed per kanji, so read ALL of it in order and never drop a syllable
+              (e.g. 薫子 with かおる above 薫 and こ above 子 => かおるこ => 카오루코, NOT 카오코; 昴 with すばる => 스바루).
+              Write names the way official Korean releases do and keep them identical on every page.
             - Do not invent text. Do not output the same bubble twice.
             $names$context
 
             Output only a JSON array. Each item has exactly these keys:
             "b": [ymin,xmin,ymax,xmax] tightly around the original text of that bubble, normalized to 0-1000
             "t": the Korean translation
+            "k": (optional) personal names that appear in this bubble, as "原文=한글" separated by ";" (e.g. "薫子=카오루코")
             "n": how many text lines (or columns, if vertical) the original has
             "v": 1 if the original text is vertical, else 0
             Output [] if there is nothing to translate.
@@ -355,6 +381,7 @@ class MangaTranslator {
         val item = runCatching { JSONObject(raw) }.getOrNull() ?: return null
         val b = item.optJSONArray("b") ?: item.optJSONArray("box_2d") ?: return null
         val ko = item.optString("t").ifEmpty { item.optString("ko") }.trim()
+        item.optString("k").takeIf { it.isNotBlank() }?.let { learn(it) }
         val w = crop.width()
         val h = crop.height()
         val box = Rect(
@@ -390,7 +417,7 @@ class MangaTranslator {
         c: Candidate, bitmap: Bitmap, crop: Rect, items: List<OcrItem>, onBubble: suspend (Bubble) -> Unit
     ) = withContext(Dispatchers.IO) {
         val image = encode(bitmap, crop)
-        val prompt = checkedPrompt(lang, items, glossary, recent.toList())
+        val prompt = checkedPrompt(lang, items, fullGlossary(), recent.toList())
         val content = JSONArray()
             .put(JSONObject().put("type", "text").put("text", prompt))
             .put(JSONObject().put("type", "image_url")
@@ -435,6 +462,7 @@ class MangaTranslator {
                     received++
                     val o = runCatching { JSONObject(obj) }.getOrNull() ?: continue
                     val text = o.optString("t").trim()
+                    o.optString("k").takeIf { it.isNotBlank() }?.let { learn(it) }
                     val item = items.getOrNull(o.optInt("i", 0) - 1)
                     // 번호가 없거나 겹치면, 번역에 일본어가 남아 있으면 건너뜁니다. (원문이 그대로 보이는 편이 오번역보다 낫습니다)
                     if (text.isEmpty() || item == null || !shown.add(o.optInt("i")) ||
