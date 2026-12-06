@@ -376,17 +376,20 @@ class OverlayService : Service() {
                     val sink: suspend (Bubble) -> Unit = { raw ->
                         // 모델이 알려 준 위치는 약간 어긋날 수 있어서, 기기가 찾은 글자 영역까지 넓혀 원문이 삐져나오지 않게 합니다.
                         val bubble = snap(raw, liveItems)
-                        count++
-                        collected.add(bubble)
-                        // 번역하는 사이 화면이 넘어갔다면 중단합니다.
-                        val latest = frame
-                        val checkNow = SystemClock.elapsedRealtime() - lastStaleCheck > 600
-                        if (checkNow) lastStaleCheck = SystemClock.elapsedRealtime()
-                        if (checkNow && staleCount < 2 && latest != null && changed(now, signature(latest), shot.width, shot.height, 0.15f)) throw Stale()
-                        try {
-                            addBubble(bubble)
-                        } catch (e: Exception) {
-                            toast("표시 오류: ${e.javaClass.simpleName} ${e.message}")
+                        // 화면의 상당 부분을 덮는 비정상적으로 큰 상자는 그리지 않습니다.
+                        if (bubble.box.width().toLong() * bubble.box.height() <= 0.25 * shot.width * shot.height) {
+                            count++
+                            collected.add(bubble)
+                            // 번역하는 사이 화면이 넘어갔다면 중단합니다.
+                            val latest = frame
+                            val checkNow = SystemClock.elapsedRealtime() - lastStaleCheck > 600
+                            if (checkNow) lastStaleCheck = SystemClock.elapsedRealtime()
+                            if (checkNow && staleCount < 2 && latest != null && changed(now, signature(latest), shot.width, shot.height, 0.15f)) throw Stale()
+                            try {
+                                addBubble(bubble)
+                            } catch (e: Exception) {
+                                toast("표시 오류: ${e.javaClass.simpleName} ${e.message}")
+                            }
                         }
                     }
 
@@ -488,8 +491,14 @@ class OverlayService : Service() {
     private fun snap(b: Bubble, items: List<OcrItem>?): Bubble {
         if (items.isNullOrEmpty()) return b
         val area = Rect(b.box).apply { inset(-b.box.width() / 10, -b.box.height() / 10) }
-        val inside = items.filter { area.contains(it.box.centerX(), it.box.centerY()) }
-        if (inside.isEmpty()) return b
+        val near = items.filter { area.contains(it.box.centerX(), it.box.centerY()) }
+        if (near.isEmpty()) return b
+        // 이웃한 다른 말풍선의 글자까지 합쳐져 상자가 커지지 않게, 모델이 가리킨 곳과 가장 많이 겹치는 한 덩어리만 씁니다.
+        val inside = OcrScanner.clusters(near).maxBy { c ->
+            val u = Rect(c[0].box)
+            c.forEach { u.union(it.box) }
+            if (u.intersect(b.box)) u.width().toLong() * u.height() else 0L
+        }
         // 원문 글자가 있는 자리만 정확히 덮습니다. 모델이 준 위치가 훨씬 넓으면 그림을 가리지 않게 글자 영역을 씁니다.
         val union = Rect(inside[0].box)
         inside.forEach { union.union(it.box) }

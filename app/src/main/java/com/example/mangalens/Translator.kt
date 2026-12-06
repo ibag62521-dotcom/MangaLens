@@ -334,7 +334,9 @@ class MangaTranslator {
             $ocr$names$context
 
             - Short interjections such as なっ, えっ, はっ, ちょっ are exclamations (뭐?!, 어…, 헉, 잠깐), never names.
-            - Never output the same sentence twice and never split one sentence into two items.
+            - One item per speech bubble. If a sentence continues into the next bubble, still output a separate item for each bubble
+              (split the Korean at a natural point) and never list OCR lines from two different bubbles in one "i".
+            - Never output the same sentence twice.
 
             Output only a JSON array. Each item has these keys:
             "i": only if OCR lines are listed above: array of the OCR line numbers that make up this bubble (use the image to decide which lines belong together), or [] if none match
@@ -391,11 +393,12 @@ class MangaTranslator {
                     val text = (0 until pieces.length()).joinToString("") { pieces.getJSONObject(it).optString("text") }
                     if (raw.length < 3000) raw.append(text)
                     for (obj in extractor.feed(text)) {
-                        val bubble = parse(obj, bitmap, crop) ?: continue
-                        if (emitted.any { overlapsMostly(it, bubble) }) continue
-                        emitted.add(bubble)
-                        remember(bubble.text)
-                        withContext(Dispatchers.Main) { onBubble(bubble) }
+                        for (bubble in parseMany(obj, bitmap, crop)) {
+                            if (emitted.any { overlapsMostly(it, bubble) }) continue
+                            emitted.add(bubble)
+                            remember(bubble.text)
+                            withContext(Dispatchers.Main) { onBubble(bubble) }
+                        }
                     }
                 }
                 if (emitted.isEmpty()) {
@@ -417,6 +420,48 @@ class MangaTranslator {
         return area > 0.5 * smaller
     }
 
+    private fun parseMany(raw: String, bitmap: Bitmap, crop: Rect): List<Bubble> {
+        val item = runCatching { JSONObject(raw) }.getOrNull() ?: return emptyList()
+        val ko = item.optString("t").ifEmpty { item.optString("ko") }.trim()
+        val ids = item.optJSONArray("i")
+        val known = hints
+        if (ko.isNotEmpty() && ids != null && known != null) {
+            val picked = (0 until ids.length()).mapNotNull { known.getOrNull(ids.optInt(it) - 1) }.distinct()
+            if (picked.isNotEmpty()) {
+                item.optString("k").takeIf { it.isNotBlank() }?.let { learn(it) }
+                return bubblesFrom(picked, ko)
+            }
+        }
+        return listOfNotNull(parse(raw, bitmap, crop))
+    }
+
+    // 모델이 서로 떨어진 말풍선들을 한 문장으로 묶었으면, 말풍선마다 글자 수에 맞춰 번역을 나눠 각자 제자리에 붙입니다.
+    // (한 말풍선이 큰 흰 상자로 커지는 문제를 막습니다)
+    private fun bubblesFrom(picked: List<OcrItem>, ko: String): List<Bubble> {
+        fun make(items: List<OcrItem>, text: String): Bubble {
+            val union = Rect(items[0].box)
+            items.forEach { union.union(it.box) }
+            val glyphs = items.map { it.glyph }.sorted()
+            return Bubble(union, text, glyphs[glyphs.size / 2], items.count { it.vertical } * 2 > items.size, items[0].background)
+        }
+        val clusters = OcrScanner.clusters(picked).sortedBy { c -> c.minOf { picked.indexOf(it) } }
+        if (clusters.size == 1) return listOf(make(picked, ko))
+        val words = ko.split(" ").filter { it.isNotEmpty() }
+        if (words.size < clusters.size) return listOf(make(clusters.maxBy { c -> c.sumOf { it.source.length } }, ko))
+        val weights = clusters.map { c -> c.sumOf { it.source.length }.coerceAtLeast(1) }
+        val total = weights.sum()
+        val result = mutableListOf<Bubble>()
+        var used = 0
+        clusters.forEachIndexed { i, c ->
+            val left = clusters.size - i - 1
+            val take = if (left == 0) words.size - used
+            else (words.size * weights[i] / total).coerceIn(1, words.size - used - left)
+            result.add(make(c, words.subList(used, used + take).joinToString(" ")))
+            used += take
+        }
+        return result
+    }
+
     private fun parse(raw: String, bitmap: Bitmap, crop: Rect): Bubble? {
         val item = runCatching { JSONObject(raw) }.getOrNull() ?: return null
         val b0 = item.optJSONArray("b") ?: item.optJSONArray("box_2d")
@@ -427,12 +472,7 @@ class MangaTranslator {
         val known = hints
         if (ko.isNotEmpty() && ids != null && known != null) {
             val picked = (0 until ids.length()).mapNotNull { known.getOrNull(ids.optInt(it) - 1) }.distinct()
-            if (picked.isNotEmpty()) {
-                val union = Rect(picked[0].box)
-                picked.forEach { union.union(it.box) }
-                val glyphs = picked.map { it.glyph }.sorted()
-                return Bubble(union, ko, glyphs[glyphs.size / 2], picked.count { it.vertical } * 2 > picked.size, picked[0].background)
-            }
+            if (picked.isNotEmpty()) return bubblesFrom(picked, ko).firstOrNull()
         }
         val b = b0 ?: return null
         val w = crop.width()

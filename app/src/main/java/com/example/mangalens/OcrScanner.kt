@@ -135,6 +135,24 @@ class OcrScanner(private val lang: String) {
     fun close() = recognizer.close()
 
     companion object {
+        /** 가까이 붙어 있는 글자 영역끼리 묶습니다. 서로 다른 말풍선을 하나로 합치지 않기 위해 씁니다. */
+        fun clusters(items: List<OcrItem>): List<List<OcrItem>> {
+            val groups = mutableListOf<MutableList<OcrItem>>()
+            for (item in items) {
+                val near = groups.filter { g ->
+                    g.any { o ->
+                        val gap = (maxOf(item.glyph, o.glyph) * 1.2f).toInt()
+                        Rect.intersects(Rect(o.box).apply { inset(-gap, -gap) }, item.box)
+                    }
+                }
+                val merged = mutableListOf(item)
+                near.forEach { merged.addAll(it) }
+                groups.removeAll { g -> near.any { it === g } }
+                groups.add(merged)
+            }
+            return groups
+        }
+
         /** 글자가 적고 단순한 장면은 가벼운 모델로, 많거나 세로쓰기가 섞인 장면은 성능 좋은 모델로 보냅니다. */
         fun tierFor(items: List<OcrItem>, lang: String): Tier {
             val chars = items.sumOf { it.source.length }
