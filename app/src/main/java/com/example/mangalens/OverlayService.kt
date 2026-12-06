@@ -36,6 +36,8 @@ import kotlinx.coroutines.*
 import kotlin.math.abs
 import kotlin.math.sqrt
 
+private class Stale : Exception()
+
 private const val COLS = 36
 private const val ROWS = 64
 
@@ -85,7 +87,8 @@ class OverlayService : Service() {
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, null, null, handler
         )
         translator = MangaTranslator(
-            intent.getStringExtra("lang") ?: "ja", intent.getStringExtra("key").orEmpty()
+            intent.getStringExtra("lang") ?: "ja", intent.getStringExtra("key").orEmpty(),
+            intent.getStringExtra("mode") ?: "fast"
         )
         attachReader()
         addButton()
@@ -170,15 +173,20 @@ class OverlayService : Service() {
                 // 화면이 멈췄고 새 내용일 때만, 무료 한도를 넘지 않는 간격으로 요청합니다.
                 if (stable < 2 || !fresh || SystemClock.elapsedRealtime() < nextRequest) continue
                 val engine = translator ?: continue
-                nextRequest = SystemClock.elapsedRealtime() + 3500
+                nextRequest = SystemClock.elapsedRealtime() + 3000
                 button?.text = "…"
                 try {
-                    val bubbles = engine.translate(shot)
-                    val latest = frame ?: shot
-                    if (latest.width == shot.width && !changed(now, signature(latest), shot.width, shot.height)) {
-                        show(bubbles)
-                        done = now
+                    engine.translate(shot) { bubble ->
+                        // 번역하는 사이 화면이 넘어갔다면 중단합니다.
+                        val latest = frame
+                        if (latest != null && changed(now, signature(latest), shot.width, shot.height)) throw Stale()
+                        addBubble(bubble)
                     }
+                    done = now
+                } catch (e: Stale) {
+                    clearOverlay()
+                    done = null
+                    nextRequest = SystemClock.elapsedRealtime() + 1000
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: ApiException) {
@@ -264,51 +272,31 @@ class OverlayService : Service() {
         wm.addView(view, lp)
     }
 
-    // 말풍선마다 작은 창을 띄워, 나머지 부분에서는 만화를 그대로 넘길 수 있게 합니다.
-    private fun show(bubbles: List<Bubble>) {
-        clearOverlay()
+    // 말풍선이 하나 도착할 때마다 바로 화면에 올립니다. 원문 글자 영역만 덮어 그림이 최대한 보입니다.
+    private fun addBubble(bubble: Bubble) {
+        val view = BubbleView(this, bubble)
         val screen = wm.maximumWindowMetrics.bounds
-        bubbles.sortedBy { it.box.top }.forEach { bubble ->
-            val box = bubble.box
-            // 세로쓰기 자리는 좁으므로 가로 글씨가 들어가도록 폭을 넓힙니다.
-            val wanted = if (bubble.vertical) sqrt(box.width().toFloat() * box.height()).toInt() else 0
-            val width = maxOf(box.width(), wanted, bubble.glyph * 3) + dp(6)
-            val room = maxOf(box.height(), bubble.glyph) + dp(6)
-            val size = fit(bubble, width - dp(4), room - dp(4))
-            val paint = TextPaint().apply { textSize = size; typeface = Typeface.DEFAULT_BOLD }
-            val needed = StaticLayout.Builder
-                .obtain(bubble.text, 0, bubble.text.length, paint, width - dp(4))
-                .setIncludePad(false).build().height + dp(4)
-            val height = maxOf(room, needed)
-            val view = TextView(this).apply {
-                text = bubble.text
-                gravity = Gravity.CENTER
-                includeFontPadding = false
-                typeface = Typeface.DEFAULT_BOLD
-                setTextColor(if (Color.luminance(bubble.background) > 0.4f) Color.BLACK else Color.WHITE)
-                background = rounded(bubble.background, 8)
-                setPadding(dp(2), dp(2), dp(2), dp(2))
-                setTextSize(TypedValue.COMPLEX_UNIT_PX, size)
-                setOnClickListener { it.visibility = View.INVISIBLE } // 누르면 원문 보기
-            }
-            val spot = place(
-                Rect(box.centerX() - width / 2, box.centerY() - height / 2,
-                    box.centerX() + width / 2, box.centerY() + height / 2),
-                screen.width(), screen.height()
-            )
-            val lp = params(width, height).apply {
-                x = spot.left
-                y = spot.top
-            }
-            wm.addView(view, lp)
-            bubbleViews.add(view)
-            bubbleRects.add(Rect(lp.x, lp.y, lp.x + width, lp.y + height))
+        val box = bubble.box
+        val width = view.boxWidth
+        val height = view.boxHeight
+        view.setOnClickListener { it.visibility = View.INVISIBLE } // 누르면 원문 보기
+        val spot = place(
+            Rect(box.centerX() - width / 2, box.centerY() - height / 2,
+                box.centerX() + width / 2, box.centerY() + height / 2),
+            screen.width(), screen.height()
+        )
+        val lp = params(width, height).apply {
+            x = spot.left
+            y = spot.top
         }
+        wm.addView(view, lp)
+        bubbleViews.add(view)
+        bubbleRects.add(Rect(lp.x, lp.y, lp.x + width, lp.y + height))
         // 버튼이 말풍선에 가려지지 않게 맨 위로 올립니다.
         button?.let {
-            val lp = it.layoutParams
+            val blp = it.layoutParams
             wm.removeView(it)
-            wm.addView(it, lp)
+            wm.addView(it, blp)
         }
     }
 
@@ -348,24 +336,6 @@ class OverlayService : Service() {
             if (bestCost < w.toLong() * h / 10 && d > h) break
         }
         return best
-    }
-
-    // 원문 글자 크기에서 시작해 자리에 들어갈 때까지 줄입니다.
-    private fun fit(bubble: Bubble, width: Int, height: Int): Float {
-        val min = dp(9).toFloat()
-        var size = maxOf(bubble.glyph * 0.95f, min)
-        val paint = TextPaint().apply { typeface = Typeface.DEFAULT_BOLD }
-        while (size > min) {
-            paint.textSize = size
-            val layout = StaticLayout.Builder
-                .obtain(bubble.text, 0, bubble.text.length, paint, width)
-                .setIncludePad(false)
-                .build()
-            val longest = bubble.text.split(" ").maxOf { paint.measureText(it) }
-            if (layout.height <= height && longest <= width) break
-            size -= 1f
-        }
-        return size
     }
 
     private fun clearOverlay() {

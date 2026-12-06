@@ -69,24 +69,10 @@ class MainActivity : Activity() {
         root.addSpaced(label("화면 속 만화를 한국어로", 17f, p.sub), 4)
 
         root.addSpaced(label("원본 언어", 13f, p.sub), 28)
-        val segment = LinearLayout(this).apply {
-            background = rounded(p.track, 10)
-            setPadding(dp(2), dp(2), dp(2), dp(2))
-        }
-        val current = prefs.getString("lang", "ja")
-        listOf("ja" to "일본어", "en" to "영어").forEach { (code, name) ->
-            val item = label(name, 15f, p.text, code == current).apply {
-                gravity = Gravity.CENTER
-                setPadding(0, dp(9), 0, dp(9))
-                if (code == current) background = rounded(p.thumb, 8)
-                setOnClickListener {
-                    prefs.edit().putString("lang", code).apply()
-                    render()
-                }
-            }
-            segment.addView(item, LinearLayout.LayoutParams(0, -2, 1f))
-        }
-        root.addSpaced(segment, 8)
+        root.addSpaced(segmentRow("lang", "ja", listOf("ja" to "일본어", "en" to "영어")), 8)
+        root.addSpaced(label("번역 모드", 13f, p.sub), 20)
+        root.addSpaced(segmentRow("mode", "fast", listOf("fast" to "빠름", "quality" to "정확")), 8)
+        root.addSpaced(label("정확 모드는 성능이 좋은 모델부터 쓰지만 하루 사용 횟수가 적어 금방 빠른 모델로 넘어가요.", 13f, p.sub), 6)
 
         root.addSpaced(label("Gemini API 키", 13f, p.sub), 24)
         val input = EditText(this).apply {
@@ -130,6 +116,27 @@ class MainActivity : Activity() {
         })
     }
 
+    private fun segmentRow(key: String, default: String, items: List<Pair<String, String>>): LinearLayout {
+        val segment = LinearLayout(this).apply {
+            background = rounded(p.track, 10)
+            setPadding(dp(2), dp(2), dp(2), dp(2))
+        }
+        val current = prefs.getString(key, default)
+        items.forEach { (code, name) ->
+            val item = label(name, 15f, p.text, code == current).apply {
+                gravity = Gravity.CENTER
+                setPadding(0, dp(9), 0, dp(9))
+                if (code == current) background = rounded(p.thumb, 8)
+                setOnClickListener {
+                    prefs.edit().putString(key, code).apply()
+                    render()
+                }
+            }
+            segment.addView(item, LinearLayout.LayoutParams(0, -2, 1f))
+        }
+        return segment
+    }
+
     private fun start() {
         if (prefs.getString("key", "").isNullOrBlank()) {
             Toast.makeText(this, "Gemini API 키를 먼저 입력해 주세요", Toast.LENGTH_LONG).show()
@@ -153,6 +160,7 @@ class MainActivity : Activity() {
                 .putExtra("data", data)
                 .putExtra("lang", prefs.getString("lang", "ja"))
                 .putExtra("key", prefs.getString("key", ""))
+                .putExtra("mode", prefs.getString("mode", "fast"))
         )
         moveTaskToBack(true)
     }

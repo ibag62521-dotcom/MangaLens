@@ -3,6 +3,7 @@ package com.example.mangalens
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Rect
+import android.os.SystemClock
 import android.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -11,25 +12,54 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
-import android.os.SystemClock
 
 // glyph: 원문 글자 하나의 크기(px), background: 말풍선 바탕색
 data class Bubble(val box: Rect, val text: String, val glyph: Int, val vertical: Boolean, val background: Int)
 
 class ApiException(val code: Int, message: String) : Exception(message)
 
-// 앞에서부터 시도하고, 한도에 걸리면 다음 모델로 넘어갑니다.
-private val MODELS = listOf(
-    "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
-    "gemini-3.6-flash",
-    "gemini-3.8-flash",
-    "gemini-3-flash-preview"
+// 빠름: 한도가 넉넉한 가벼운 모델 먼저 / 정확: 성능 좋은 모델 먼저. 한도에 걸리면 다음 모델로 넘어갑니다.
+private val FAST = listOf(
+    "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash", "gemini-3-flash-preview"
+)
+private val QUALITY = listOf(
+    "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3-flash-preview"
 )
 
-class MangaTranslator(private val lang: String, private val key: String) {
+// 스트리밍으로 조금씩 도착하는 JSON 배열에서, 완성된 객체를 하나씩 꺼냅니다.
+private class ObjectExtractor {
+    private var depth = 0
+    private var inString = false
+    private var escaped = false
+    private val current = StringBuilder()
 
-    // 모델별로 다시 쓸 수 있는 시각(ms)과 영구 제외 여부
+    fun feed(chunk: String): List<String> {
+        val done = mutableListOf<String>()
+        for (c in chunk) {
+            if (depth == 0) {
+                if (c == '{') { depth = 1; current.setLength(0); current.append(c) }
+                continue
+            }
+            current.append(c)
+            if (inString) {
+                when {
+                    escaped -> escaped = false
+                    c == '\\' -> escaped = true
+                    c == '"' -> inString = false
+                }
+            } else when (c) {
+                '"' -> inString = true
+                '{' -> depth++
+                '}' -> { depth--; if (depth == 0) done.add(current.toString()) }
+            }
+        }
+        return done
+    }
+}
+
+class MangaTranslator(private val lang: String, private val key: String, mode: String) {
+
+    private val models = if (mode == "quality") QUALITY else FAST
     private val blockedUntil = HashMap<String, Long>()
     private val missing = HashSet<String>()
     private val recent = ArrayDeque<String>()
@@ -37,141 +67,158 @@ class MangaTranslator(private val lang: String, private val key: String) {
         private set
 
     /** 모든 모델이 한도에 걸렸을 때, 가장 빨리 풀리는 시각 */
-    fun nextAvailable(): Long {
-        val times = MODELS.filter { it !in missing }.map { blockedUntil[it] ?: 0L }
-        return times.minOrNull() ?: Long.MAX_VALUE
-    }
+    fun nextAvailable(): Long =
+        models.filter { it !in missing }.map { blockedUntil[it] ?: 0L }.minOrNull() ?: Long.MAX_VALUE
 
-    suspend fun translate(bitmap: Bitmap): List<Bubble> {
+    /** 말풍선이 하나 완성될 때마다 onBubble을 (메인 스레드에서) 부릅니다. */
+    suspend fun translate(bitmap: Bitmap, onBubble: suspend (Bubble) -> Unit) {
         var limited: ApiException? = null
-        for (model in MODELS) {
+        for (model in models) {
             if (model in missing) continue
             if ((blockedUntil[model] ?: 0L) > SystemClock.elapsedRealtime()) continue
             try {
-                val result = request(model, bitmap)
+                request(model, bitmap, onBubble)
                 lastModel = model
-                return result
+                return
             } catch (e: ApiException) {
                 when {
                     e.code == 429 -> {
-                        // 하루 한도면 오래, 분당 한도면 잠깐 쉬게 합니다.
                         val daily = e.message.orEmpty().contains("day", ignoreCase = true)
                         blockedUntil[model] = SystemClock.elapsedRealtime() + if (daily) 6 * 3600_000L else 65_000L
                         limited = e
                     }
                     e.code == 404 || (e.code == 400 && !e.message.orEmpty().contains("key", true)) -> {
-                        missing.add(model) // 이 키로는 쓸 수 없는 모델
+                        missing.add(model)
                         limited = e
                     }
                     e.code in 500..599 -> {
                         blockedUntil[model] = SystemClock.elapsedRealtime() + 30_000L
                         limited = e
                     }
-                    else -> throw e // 키 오류 등은 모델을 바꿔도 소용없음
+                    else -> throw e
                 }
             }
         }
-        throw limited?.let { ApiException(429, "모든 무료 모델의 한도를 사용했어요") } ?: ApiException(429, "사용할 수 있는 모델이 없어요")
+        throw if (limited != null) ApiException(429, "모든 무료 모델의 한도를 사용했어요")
+        else ApiException(429, "사용할 수 있는 모델이 없어요")
     }
 
-    private suspend fun request(model: String, bitmap: Bitmap): List<Bubble> = withContext(Dispatchers.IO) {
-        // 긴 변 1280px로 줄여 전송·처리 시간을 줄입니다. 좌표는 0~1000 비율이라 영향 없습니다.
-        val ratio = 1280f / maxOf(bitmap.width, bitmap.height)
-        val sent = if (ratio < 1f) Bitmap.createScaledBitmap(
-            bitmap, (bitmap.width * ratio).toInt(), (bitmap.height * ratio).toInt(), true
-        ) else bitmap
-        val jpeg = ByteArrayOutputStream().also { sent.compress(Bitmap.CompressFormat.JPEG, 80, it) }
-        if (sent !== bitmap) sent.recycle()
+    private fun prompt(): String {
         val source = if (lang == "ja") "Japanese" else "English"
         val context = if (recent.isEmpty()) "" else
-            "\nEarlier lines from this story (keep names, speech style and terms consistent):\n" +
+            "\nEarlier lines from this story (keep names, terms and speech style consistent):\n" +
                 recent.joinToString("\n") { "- $it" }
-        val prompt = """
-            You are a professional manga localizer translating $source into Korean for a webtoon-style reading app.
-            The image is a phone screenshot of a $source manga page.
-            Translate every speech bubble, thought bubble and narration box that is part of the manga artwork.
+        return """
+            You are a professional manga localizer. Translate this $source manga page (a phone screenshot) into Korean,
+            in the natural style of official Korean manga releases.
 
-            Rules:
-            - Read the whole page first. Work out who speaks to whom (age, gender, closeness) and keep that speech level
-              (반말/존댓말) consistent. Write what a native Korean would actually say, not a word-by-word translation.
-            - Japanese vertical text reads top to bottom, columns from right to left. Merge all columns and lines of one bubble into one item.
-            - Ignore furigana (the tiny kana beside kanji), the status bar, browser or app menus, buttons, page numbers and Korean text.
-            - Translate sound effects only when they carry meaning; otherwise skip them. Keep "..." and "!" feelings natural.
-            - Keep each translation short enough to fit the bubble; use the same line length as the original where possible.
-            - Do not invent text and do not translate the same bubble twice.
+            What to translate: every speech bubble, thought bubble and narration box that is part of the artwork.
+            What to ignore: furigana (tiny kana beside kanji), the status bar, browser/app menus and buttons, page numbers,
+            Korean text, and sound effects that carry no meaning.
+
+            Quality rules:
+            - Read the whole page first. Decide who is speaking to whom (age, gender, closeness) and use a consistent speech level.
+              Casual friends or inner thoughts use 반말; strangers, elders and polite characters use 존댓말.
+            - Translate the intent, not the words. Drop subjects and fillers that Korean would not say. Keep the emotion
+              of "…", "!" and "?", and of endings such as なぁ, よ, ね, だろ.
+            - Keep it short and punchy so it fits a small bubble. Never explain or add notes.
+            - Examples: まさかもう… → 설마 벌써…   /   早く着きすぎたな… → 너무 일찍 왔네…   /   えっ… → 어…?
+            - Japanese vertical text reads top to bottom, columns from right to left; merge all columns of one bubble into one item.
+            - Do not invent text. Do not output the same bubble twice.
             $context
 
-            Return only a JSON array. Each item:
-            {"box_2d":[ymin,xmin,ymax,xmax] tightly around the original text of that bubble, normalized 0-1000,
-             "ko":"translation", "size": height of one original character normalized 0-1000 of the image height,
-             "vertical": true if the original text is vertical}
-            Return [] if there is nothing to translate.
+            Output only a JSON array. Each item has exactly these keys:
+            "b": [ymin,xmin,ymax,xmax] tightly around the original text of that bubble, normalized to 0-1000
+            "t": the Korean translation
+            "n": how many text lines (or columns, if vertical) the original has
+            "v": 1 if the original text is vertical, else 0
+            Output [] if there is nothing to translate.
         """.trimIndent()
-
-        val parts = JSONArray()
-            .put(JSONObject().put("inline_data", JSONObject()
-                .put("mime_type", "image/jpeg")
-                .put("data", Base64.encodeToString(jpeg.toByteArray(), Base64.NO_WRAP))))
-            .put(JSONObject().put("text", prompt))
-        val body = JSONObject()
-            .put("contents", JSONArray().put(JSONObject().put("parts", parts)))
-            .put("generationConfig", JSONObject().put("responseMimeType", "application/json"))
-
-        val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
-        val http = url.openConnection() as HttpURLConnection
-        val response = try {
-            http.requestMethod = "POST"
-            http.connectTimeout = 10000
-            http.readTimeout = 30000
-            http.doOutput = true
-            http.setRequestProperty("Content-Type", "application/json")
-            http.setRequestProperty("x-goog-api-key", key)
-            http.outputStream.use { it.write(body.toString().toByteArray()) }
-            if (http.responseCode != 200) {
-                val error = http.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
-                val message = runCatching { JSONObject(error).getJSONObject("error").getString("message") }
-                    .getOrDefault("")
-                throw ApiException(http.responseCode, message)
-            }
-            http.inputStream.bufferedReader().use { it.readText() }
-        } finally {
-            http.disconnect()
-        }
-        parse(response, bitmap)
     }
 
-    private fun parse(response: String, bitmap: Bitmap): List<Bubble> {
-        val parts = JSONObject(response).getJSONArray("candidates").getJSONObject(0)
-            .getJSONObject("content").getJSONArray("parts")
-        val text = (0 until parts.length()).joinToString("") { parts.getJSONObject(it).optString("text") }
-        val items = JSONArray(text.substring(text.indexOf('['), text.lastIndexOf(']') + 1))
+    private suspend fun request(model: String, bitmap: Bitmap, onBubble: suspend (Bubble) -> Unit) =
+        withContext(Dispatchers.IO) {
+            // 긴 변 1280px로 줄여 전송·처리 시간을 줄입니다. 좌표는 0~1000 비율이라 영향 없습니다.
+            val ratio = 1280f / maxOf(bitmap.width, bitmap.height)
+            val sent = if (ratio < 1f) Bitmap.createScaledBitmap(
+                bitmap, (bitmap.width * ratio).toInt(), (bitmap.height * ratio).toInt(), true
+            ) else bitmap
+            val jpeg = ByteArrayOutputStream().also { sent.compress(Bitmap.CompressFormat.JPEG, 80, it) }
+            if (sent !== bitmap) sent.recycle()
+
+            val parts = JSONArray()
+                .put(JSONObject().put("inline_data", JSONObject()
+                    .put("mime_type", "image/jpeg")
+                    .put("data", Base64.encodeToString(jpeg.toByteArray(), Base64.NO_WRAP))))
+                .put(JSONObject().put("text", prompt()))
+            val body = JSONObject()
+                .put("contents", JSONArray().put(JSONObject().put("parts", parts)))
+                .put("generationConfig", JSONObject().put("responseMimeType", "application/json"))
+
+            val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:streamGenerateContent?alt=sse")
+            val http = url.openConnection() as HttpURLConnection
+            try {
+                http.requestMethod = "POST"
+                http.connectTimeout = 10000
+                http.readTimeout = 30000
+                http.doOutput = true
+                http.setRequestProperty("Content-Type", "application/json")
+                http.setRequestProperty("x-goog-api-key", key)
+                http.outputStream.use { it.write(body.toString().toByteArray()) }
+                if (http.responseCode != 200) {
+                    val error = http.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                    val message = runCatching { JSONObject(error).getJSONObject("error").getString("message") }
+                        .getOrDefault("")
+                    throw ApiException(http.responseCode, message)
+                }
+                val extractor = ObjectExtractor()
+                val emitted = mutableListOf<Bubble>()
+                val reader = http.inputStream.bufferedReader()
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    if (!line.startsWith("data:")) continue
+                    val chunk = runCatching { JSONObject(line.substring(5).trim()) }.getOrNull() ?: continue
+                    val pieces = chunk.optJSONArray("candidates")?.optJSONObject(0)
+                        ?.optJSONObject("content")?.optJSONArray("parts") ?: continue
+                    val text = (0 until pieces.length()).joinToString("") { pieces.getJSONObject(it).optString("text") }
+                    for (raw in extractor.feed(text)) {
+                        val bubble = parse(raw, bitmap) ?: continue
+                        if (emitted.any { overlapsMostly(it, bubble) }) continue
+                        emitted.add(bubble)
+                        recent.addLast(bubble.text)
+                        if (recent.size > 12) recent.removeFirst()
+                        withContext(Dispatchers.Main) { onBubble(bubble) }
+                    }
+                }
+            } finally {
+                http.disconnect()
+            }
+        }
+
+    private fun overlapsMostly(a: Bubble, b: Bubble): Boolean {
+        val inter = Rect(a.box)
+        if (!inter.intersect(b.box)) return false
+        val area = inter.width().toLong() * inter.height()
+        val smaller = minOf(a.box.width().toLong() * a.box.height(), b.box.width().toLong() * b.box.height())
+        return area > 0.5 * smaller
+    }
+
+    private fun parse(raw: String, bitmap: Bitmap): Bubble? {
+        val item = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+        val b = item.optJSONArray("b") ?: return null
+        val ko = item.optString("t").trim()
         val w = bitmap.width
         val h = bitmap.height
-        val bubbles = (0 until items.length()).mapNotNull { i ->
-            val item = items.optJSONObject(i) ?: return@mapNotNull null
-            val b = item.optJSONArray("box_2d") ?: return@mapNotNull null
-            val ko = item.optString("ko").trim()
-            val box = Rect(
-                (b.optInt(1) * w / 1000).coerceIn(0, w), (b.optInt(0) * h / 1000).coerceIn(0, h),
-                (b.optInt(3) * w / 1000).coerceIn(0, w), (b.optInt(2) * h / 1000).coerceIn(0, h)
-            )
-            if (ko.isEmpty() || box.isEmpty) return@mapNotNull null
-            val glyph = (item.optDouble("size", 18.0) * h / 1000).toInt().coerceIn(12, h / 15)
-            Bubble(box, ko, glyph, item.optBoolean("vertical"), backgroundOf(bitmap, box))
-        }
-        // 같은 말풍선이 두 번 나오면 하나만 남깁니다.
-        val unique = mutableListOf<Bubble>()
-        for (bubble in bubbles) {
-            val dup = unique.any { other ->
-                val inter = Rect(other.box)
-                inter.intersect(bubble.box) &&
-                    inter.width().toLong() * inter.height() >
-                    0.5 * minOf(other.box.width().toLong() * other.box.height(), bubble.box.width().toLong() * bubble.box.height())
-            }
-            if (!dup) unique.add(bubble)
-        }
-        unique.forEach { recent.addLast(it.text); if (recent.size > 12) recent.removeFirst() }
-        return unique
+        val box = Rect(
+            (b.optInt(1) * w / 1000).coerceIn(0, w), (b.optInt(0) * h / 1000).coerceIn(0, h),
+            (b.optInt(3) * w / 1000).coerceIn(0, w), (b.optInt(2) * h / 1000).coerceIn(0, h)
+        )
+        if (ko.isEmpty() || box.width() < 8 || box.height() < 8) return null
+        val vertical = item.optInt("v", 0) == 1
+        val lines = item.optInt("n", 1).coerceIn(1, 12)
+        // 글자 한 칸 크기 = (세로쓰기면 가로폭, 아니면 세로높이) ÷ 줄 수
+        val glyph = ((if (vertical) box.width() else box.height()) / lines).coerceIn(10, h / 10)
+        return Bubble(box, ko, glyph, vertical, backgroundOf(bitmap, box))
     }
 
     // 글자 영역 테두리에서 밝기가 중간인 색을 바탕색으로 사용합니다.
