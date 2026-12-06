@@ -451,9 +451,11 @@ class MangaTranslator {
             val union = Rect(items[0].box)
             items.forEach { union.union(it.box) }
             val glyphs = items.map { it.glyph }.sorted()
-            return Bubble(union, text, glyphs[glyphs.size / 2], items.count { it.vertical } * 2 > items.size, items[0].background)
+            val tall = lang == "ja" && union.height() > union.width() * 1.6f
+            return Bubble(union, text, glyphs[glyphs.size / 2], tall || items.count { it.vertical } * 2 > items.size, items[0].background)
         }
-        val clusters = OcrScanner.clusters(picked).sortedBy { c -> c.minOf { picked.indexOf(it) } }
+        // 같은 말풍선의 줄들은 간격이 좀 떨어져 있어도 하나로 봅니다. 말풍선 두 개 이상 크기만큼 멀어야 따로 나눕니다.
+        val clusters = OcrScanner.clusters(picked, 3.5f).sortedBy { c -> c.minOf { picked.indexOf(it) } }
         if (clusters.size == 1) return listOf(make(picked, ko))
         val words = ko.split(" ").filter { it.isNotEmpty() }
         if (words.size < clusters.size) return listOf(make(clusters.maxBy { c -> c.sumOf { it.source.length } }, ko))

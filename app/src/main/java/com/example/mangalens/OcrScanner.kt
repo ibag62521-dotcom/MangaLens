@@ -136,12 +136,12 @@ class OcrScanner(private val lang: String) {
 
     companion object {
         /** 가까이 붙어 있는 글자 영역끼리 묶습니다. 서로 다른 말풍선을 하나로 합치지 않기 위해 씁니다. */
-        fun clusters(items: List<OcrItem>): List<List<OcrItem>> {
+        fun clusters(items: List<OcrItem>, gapFactor: Float = 1.2f): List<List<OcrItem>> {
             val groups = mutableListOf<MutableList<OcrItem>>()
             for (item in items) {
                 val near = groups.filter { g ->
                     g.any { o ->
-                        val gap = (maxOf(item.glyph, o.glyph) * 1.2f).toInt()
+                        val gap = (maxOf(item.glyph, o.glyph) * gapFactor).toInt()
                         Rect.intersects(Rect(o.box).apply { inset(-gap, -gap) }, item.box)
                     }
                 }

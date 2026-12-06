@@ -58,9 +58,15 @@ class BubbleView(context: Context, private val bubble: Bubble) : View(context) {
             if (split.size * s * 1.1f <= w0) { result = split; break }
             s -= 1f
         }
+        var needH = h0
         if (result == null) {
+            // 영역이 너무 작아 가장 작은 글자로도 안 들어가면, 영역 폭에 들어가는 줄 수로 나누고 높이를 늘립니다.
             s = minSize
-            result = split(chars, floor(h0 / (s * 1.05f)).toInt().coerceAtLeast(1))
+            val colsAvail = floor(w0 / (s * 1.1f)).toInt().coerceAtLeast(1)
+            val total = chars.sumOf { weight(it) }
+            val cap = maxOf(ceil(total / colsAvail).toInt(), floor(h0 / (s * 1.05f)).toInt()).coerceAtLeast(1)
+            result = split(chars, cap)
+            needH = maxOf(h0, ceil(cap * s * 1.05f).toInt() + pad * 2)
         }
         size = s
         paint.textSize = s
@@ -68,7 +74,7 @@ class BubbleView(context: Context, private val bubble: Bubble) : View(context) {
         rowH = s * 1.05f
         colW = s * 1.1f
         boxWidth = maxOf(w0, ceil(columns.size * colW).toInt() + pad * 2)
-        boxHeight = h0
+        boxHeight = needH
     }
 
     private fun weight(c: Char) = if (c == ' ') 0.5 else 1.0
