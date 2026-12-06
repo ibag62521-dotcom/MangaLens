@@ -32,14 +32,21 @@ class OcrScanner(private val lang: String) {
 
     suspend fun scan(bitmap: Bitmap, crop: Rect): List<OcrItem> {
         val region = Bitmap.createBitmap(bitmap, crop.left, crop.top, crop.width(), crop.height())
+        // 후리가나 같은 작은 글자는 키워서 읽어야 정확합니다. 화면이 작으면 1.5배로 키워 인식합니다.
+        val scale = if (region.width < 1500) 1.5f else 1f
+        val input = if (scale > 1f) Bitmap.createScaledBitmap(
+            region, (region.width * scale).toInt(), (region.height * scale).toInt(), true
+        ) else region
         val result = try {
-            recognizer.process(InputImage.fromBitmap(region, 0)).await()
+            recognizer.process(InputImage.fromBitmap(input, 0)).await()
         } finally {
+            if (input !== region) input.recycle()
             region.recycle()
         }
         val lines = result.textBlocks.flatMap { it.lines }.mapNotNull { line ->
             val b = line.boundingBox ?: return@mapNotNull null
-            OcrLine(Rect(b).apply { offset(crop.left, crop.top) }, line.text)
+            val box = Rect((b.left / scale).toInt(), (b.top / scale).toInt(), (b.right / scale).toInt(), (b.bottom / scale).toInt())
+            OcrLine(box.apply { offset(crop.left, crop.top) }, line.text)
         }
         return group(lines).mapNotNull { members ->
             // 후리가나(한자 옆 작은 글자)는 본문에서 빼고, 이름 읽는 법 힌트로만 씁니다.
@@ -50,7 +57,7 @@ class OcrScanner(private val lang: String) {
             val vertical = lang == "ja" && main.count { it.vertical } * 2 > main.size
             val source = join(main, vertical)
             if (!isSource(source)) return@mapNotNull null
-            val furigana = join(small.filter { l -> l.text.all { it in '぀'..'ヿ' || it == 'ー' } }, vertical)
+            val furigana = join(small.filter { l -> l.text.all { it in '぀'..'ヿ' || it == 'ー' } }, vertical, " ")
             val glyph = main.map { it.glyph }.sorted()[main.size / 2]
             // 후리가나까지 포함한 글자 영역 전체를 덮어야 원문이 삐져나오지 않습니다.
             val box = Rect(members[0].box)
@@ -83,9 +90,23 @@ class OcrScanner(private val lang: String) {
         return Rect.intersects(grown, b.box) && small >= large * 0.3f
     }
 
-    private fun join(lines: List<OcrLine>, vertical: Boolean): String {
-        val ordered = if (vertical) lines.sortedByDescending { it.box.centerX() } else lines.sortedBy { it.box.top }
-        if (lang == "ja") return ordered.joinToString("") { it.text }
+    // 세로쓰기는 오른쪽 줄부터, 같은 줄 안에서는 위에서 아래로 읽습니다. (후리가나 조각들도 같은 순서)
+    private fun readingOrder(lines: List<OcrLine>, vertical: Boolean): List<OcrLine> {
+        if (!vertical) return lines.sortedWith(compareBy({ it.box.top / maxOf(1, it.glyph) }, { it.box.left }))
+        val result = mutableListOf<OcrLine>()
+        val rest = lines.sortedByDescending { it.box.centerX() }.toMutableList()
+        while (rest.isNotEmpty()) {
+            val first = rest.first()
+            val column = rest.filter { kotlin.math.abs(it.box.centerX() - first.box.centerX()) <= first.glyph * 0.6f }
+            rest.removeAll(column.toSet())
+            result.addAll(column.sortedBy { it.box.top })
+        }
+        return result
+    }
+
+    private fun join(lines: List<OcrLine>, vertical: Boolean, separator: String = ""): String {
+        val ordered = readingOrder(lines, vertical)
+        if (lang == "ja") return ordered.joinToString(separator) { it.text }
         val joined = ordered.joinToString("\n") { it.text }.replace("-\n", "").replace("\n", " ")
         return joined.lowercase()
             .replace(Regex("(^|[.!?]\\s+)([a-z])")) { it.groupValues[1] + it.groupValues[2].uppercase() }

@@ -486,8 +486,12 @@ class OverlayService : Service() {
         val area = Rect(b.box).apply { inset(-b.box.width() / 10, -b.box.height() / 10) }
         val inside = items.filter { area.contains(it.box.centerX(), it.box.centerY()) }
         if (inside.isEmpty()) return b
-        val union = Rect(b.box)
+        // 원문 글자가 있는 자리만 정확히 덮습니다. 모델이 준 위치가 훨씬 넓으면 그림을 가리지 않게 글자 영역을 씁니다.
+        val union = Rect(inside[0].box)
         inside.forEach { union.union(it.box) }
+        val modelArea = b.box.width().toLong() * b.box.height()
+        val textArea = union.width().toLong() * union.height()
+        if (modelArea <= textArea * 1.6) union.union(b.box)
         val glyphs = inside.map { it.glyph }.sorted()
         return Bubble(union, b.text, glyphs[glyphs.size / 2], inside.count { it.vertical } * 2 > inside.size, inside[0].background)
     }
