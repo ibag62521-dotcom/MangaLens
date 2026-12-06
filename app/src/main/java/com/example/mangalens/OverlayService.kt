@@ -183,14 +183,17 @@ class OverlayService : Service() {
                     throw e
                 } catch (e: ApiException) {
                     when (e.code) {
-                        429 -> toast("무료 사용 한도에 도달했어요. 잠시 멈춥니다")
+                        429 -> {
+                            toast("모든 무료 모델의 한도를 사용했어요. 풀리면 자동으로 이어갑니다")
+                            nextRequest = maxOf(engine.nextAvailable(), SystemClock.elapsedRealtime() + 20000)
+                        }
                         400, 401, 403 -> toast("API 키를 확인해 주세요: ${e.message}")
                         else -> toast("번역 서버 오류 ${e.code}: ${e.message}")
                     }
                     // 같은 오류로 한도를 낭비하지 않도록 멈춥니다. 버튼을 누르면 다시 시도합니다.
-                    if (e.code in listOf(400, 401, 403, 404, 429)) {
+                    if (e.code in listOf(400, 401, 403)) {
                         setPaused(true)
-                    } else nextRequest = SystemClock.elapsedRealtime() + 15000
+                    } else if (e.code != 429) nextRequest = SystemClock.elapsedRealtime() + 15000
                 } catch (e: Exception) {
                     toast("번역 실패: ${e.message}")
                     nextRequest = SystemClock.elapsedRealtime() + 15000

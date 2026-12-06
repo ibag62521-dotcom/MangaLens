@@ -11,17 +11,69 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import android.os.SystemClock
 
 // glyph: 원문 글자 하나의 크기(px), background: 말풍선 바탕색
 data class Bubble(val box: Rect, val text: String, val glyph: Int, val vertical: Boolean, val background: Int)
 
 class ApiException(val code: Int, message: String) : Exception(message)
 
-private const val MODEL = "gemini-3.5-flash-lite"
+// 앞에서부터 시도하고, 한도에 걸리면 다음 모델로 넘어갑니다.
+private val MODELS = listOf(
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-3.8-flash",
+    "gemini-3-flash-preview"
+)
 
 class MangaTranslator(private val lang: String, private val key: String) {
 
-    suspend fun translate(bitmap: Bitmap): List<Bubble> = withContext(Dispatchers.IO) {
+    // 모델별로 다시 쓸 수 있는 시각(ms)과 영구 제외 여부
+    private val blockedUntil = HashMap<String, Long>()
+    private val missing = HashSet<String>()
+    var lastModel = ""
+        private set
+
+    /** 모든 모델이 한도에 걸렸을 때, 가장 빨리 풀리는 시각 */
+    fun nextAvailable(): Long {
+        val times = MODELS.filter { it !in missing }.map { blockedUntil[it] ?: 0L }
+        return times.minOrNull() ?: Long.MAX_VALUE
+    }
+
+    suspend fun translate(bitmap: Bitmap): List<Bubble> {
+        var limited: ApiException? = null
+        for (model in MODELS) {
+            if (model in missing) continue
+            if ((blockedUntil[model] ?: 0L) > SystemClock.elapsedRealtime()) continue
+            try {
+                val result = request(model, bitmap)
+                lastModel = model
+                return result
+            } catch (e: ApiException) {
+                when {
+                    e.code == 429 -> {
+                        // 하루 한도면 오래, 분당 한도면 잠깐 쉬게 합니다.
+                        val daily = e.message.orEmpty().contains("day", ignoreCase = true)
+                        blockedUntil[model] = SystemClock.elapsedRealtime() + if (daily) 6 * 3600_000L else 65_000L
+                        limited = e
+                    }
+                    e.code == 404 || (e.code == 400 && !e.message.orEmpty().contains("key", true)) -> {
+                        missing.add(model) // 이 키로는 쓸 수 없는 모델
+                        limited = e
+                    }
+                    e.code in 500..599 -> {
+                        blockedUntil[model] = SystemClock.elapsedRealtime() + 30_000L
+                        limited = e
+                    }
+                    else -> throw e // 키 오류 등은 모델을 바꿔도 소용없음
+                }
+            }
+        }
+        throw limited?.let { ApiException(429, "모든 무료 모델의 한도를 사용했어요") } ?: ApiException(429, "사용할 수 있는 모델이 없어요")
+    }
+
+    private suspend fun request(model: String, bitmap: Bitmap): List<Bubble> = withContext(Dispatchers.IO) {
         val jpeg = ByteArrayOutputStream().also { bitmap.compress(Bitmap.CompressFormat.JPEG, 85, it) }
         val source = if (lang == "ja") "Japanese" else "English"
         val prompt = """
@@ -44,7 +96,7 @@ class MangaTranslator(private val lang: String, private val key: String) {
             .put("contents", JSONArray().put(JSONObject().put("parts", parts)))
             .put("generationConfig", JSONObject().put("responseMimeType", "application/json"))
 
-        val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$MODEL:generateContent")
+        val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
         val http = url.openConnection() as HttpURLConnection
         val response = try {
             http.requestMethod = "POST"
