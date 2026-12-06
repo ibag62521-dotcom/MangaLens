@@ -336,11 +336,13 @@ class MangaTranslator {
             - Short interjections such as なっ, えっ, はっ, ちょっ are exclamations (뭐?!, 어…, 헉, 잠깐), never names.
             - One item per speech bubble. If a sentence continues into the next bubble, still output a separate item for each bubble
               (split the Korean at a natural point) and never list OCR lines from two different bubbles in one "i".
+            - Stylized lettering drawn directly on the artwork with no bubble (inner monologue, narration, large calligraphic words such as
+              なんて狡い or 人間なの？) must be translated too. Only skip pure sound effects.
             - Never output the same sentence twice.
 
             Output only a JSON array. Each item has these keys:
             "i": only if OCR lines are listed above: array of the OCR line numbers that make up this bubble (use the image to decide which lines belong together), or [] if none match
-            "b": [ymin,xmin,ymax,xmax] tightly around the original text of that bubble, normalized to 0-1000 (you may omit it when "i" is not empty)
+            "b": [ymin,xmin,ymax,xmax] tightly around the original text of that bubble, normalized to 0-1000 
             "t": the Korean translation
             "k": (optional) personal names that appear in this bubble, as "原文=한글" separated by ";" (e.g. "薫子=카오루코")
             "n": how many text lines (or columns, if vertical) the original has
@@ -428,8 +430,15 @@ class MangaTranslator {
         if (ko.isNotEmpty() && ids != null && known != null) {
             val picked = (0 until ids.length()).mapNotNull { known.getOrNull(ids.optInt(it) - 1) }.distinct()
             if (picked.isNotEmpty()) {
-                item.optString("k").takeIf { it.isNotBlank() }?.let { learn(it) }
-                return bubblesFrom(picked, ko)
+                val viaIds = bubblesFrom(picked, ko)
+                val model = parse(raw, bitmap, crop)
+                // 글자 인식이 일부만 읽었다면(예: 큰 장식 글자에서 후리가나만 읽힘) 모델이 알려 준 상자를 씁니다.
+                if (model != null && viaIds.size == 1) {
+                    val a = viaIds[0].box.width().toLong() * viaIds[0].box.height()
+                    val m = model.box.width().toLong() * model.box.height()
+                    if (a * 2 < m) return listOf(model)
+                }
+                return viaIds
             }
         }
         return listOfNotNull(parse(raw, bitmap, crop))
@@ -472,7 +481,6 @@ class MangaTranslator {
         val known = hints
         if (ko.isNotEmpty() && ids != null && known != null) {
             val picked = (0 until ids.length()).mapNotNull { known.getOrNull(ids.optInt(it) - 1) }.distinct()
-            if (picked.isNotEmpty()) return bubblesFrom(picked, ko).firstOrNull()
         }
         val b = b0 ?: return null
         val w = crop.width()

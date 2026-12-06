@@ -504,6 +504,8 @@ class OverlayService : Service() {
         inside.forEach { union.union(it.box) }
         val modelArea = b.box.width().toLong() * b.box.height()
         val textArea = union.width().toLong() * union.height()
+        // 글자 인식이 일부만 읽었다고 보이면(모델 상자의 30% 미만) 모델이 알려 준 상자를 그대로 씁니다.
+        if (textArea * 10 < modelArea * 3) return b
         if (modelArea <= textArea * 1.6) union.union(b.box)
         val glyphs = inside.map { it.glyph }.sorted()
         return Bubble(union, b.text, glyphs[glyphs.size / 2], inside.count { it.vertical } * 2 > inside.size, inside[0].background)

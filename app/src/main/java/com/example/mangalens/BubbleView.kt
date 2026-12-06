@@ -36,7 +36,9 @@ class BubbleView(context: Context, private val bubble: Bubble) : View(context) {
     init {
         val minSize = context.dp(8).toFloat()
         // 한글은 가나보다 꽉 차 보이므로 원문보다 약간 작게, 그리고 만화 글자 크기의 상식적인 한계(화면 폭의 5%)를 넘지 않게 합니다.
-        val ceiling = context.resources.displayMetrics.widthPixels * 0.05f
+        // 장식처럼 크게 쓴 글자(말풍선 없는 대사 등)는 더 크게 허용합니다.
+        val screenW = context.resources.displayMetrics.widthPixels
+        val ceiling = screenW * (if (bubble.glyph >= screenW * 0.06f) 0.09f else 0.05f)
         val maxSize = maxOf(minOf(bubble.glyph * 0.9f, ceiling), minSize)
         // 원문 글자 영역에 살짝 여유를 둬서 원문이 삐져나오지 않게 합니다.
         val w0 = bubble.box.width() + context.dp(4)
@@ -71,7 +73,7 @@ class BubbleView(context: Context, private val bubble: Bubble) : View(context) {
 
     private fun weight(c: Char) = if (c == ' ') 0.5 else 1.0
 
-    // 줄마다 글자 수를 고르게 나누되, 가능하면 띄어쓰기 자리에서 줄을 바꿉니다.
+    // 줄마다 글자 수를 고르게 나누되, 단어 중간에서 끊지 않고 띄어쓰기 자리에서 줄을 바꿉니다.
     private fun split(chars: List<Char>, cap: Int): List<String> {
         val total = chars.sumOf { weight(it) }
         val cols = ceil(total / cap).toInt().coerceAtLeast(1)
@@ -79,20 +81,34 @@ class BubbleView(context: Context, private val bubble: Bubble) : View(context) {
         val out = mutableListOf<String>()
         val cur = StringBuilder()
         var w = 0.0
+        fun flush() {
+            out.add(cur.toString().trim())
+            cur.setLength(0)
+            w = 0.0
+        }
         for (ch in chars) {
             if (ch == ' ') {
                 if (cur.isEmpty()) continue
-                if (w >= limit * 0.7) {
-                    out.add(cur.toString().trimEnd()); cur.setLength(0); w = 0.0
-                    continue
-                }
+                if (w >= limit * 0.7) { flush(); continue }
             } else if (w + 1.0 > limit + 1e-6 && cur.isNotEmpty()) {
-                out.add(cur.toString().trimEnd()); cur.setLength(0); w = 0.0
+                val sp = cur.lastIndexOf(" ")
+                if (sp > 0 && sp >= cur.length * 0.4) {
+                    val rest = cur.substring(sp + 1)
+                    out.add(cur.substring(0, sp).trim())
+                    cur.setLength(0)
+                    cur.append(rest)
+                    w = rest.sumOf { weight(it) }
+                } else flush()
             }
             cur.append(ch)
             w += weight(ch)
         }
-        if (cur.isNotEmpty()) out.add(cur.toString().trimEnd())
+        if (cur.isNotEmpty()) flush()
+        // 마지막 줄에 한 글자만 남으면 앞줄에 붙입니다.
+        if (out.size >= 2 && out.last().length == 1 && out[out.size - 2].sumOf { weight(it) } < cap) {
+            val last = out.removeAt(out.size - 1)
+            out[out.size - 1] = out.last() + last
+        }
         return out
     }
 
