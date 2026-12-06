@@ -48,8 +48,12 @@ class MainActivity : Activity() {
     // ---- 오프라인 모델(Gemma 4 E2B, 약 2.6GB, Apache-2.0) 내려받기 ----
     private val ui = Handler(Looper.getMainLooper())
     private var modelStatus: TextView? = null
-    private val modelName = "gemma-4-E2B-it.litertlm"
-    private val modelUrl = "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm"
+    // 작고 빠른 E2B(약 2.6GB) / 더 정확한 E4B(약 3.7GB)
+    private fun big() = prefs.getString("omodel", "e2b") == "e4b"
+    private val modelName get() = if (big()) "gemma-4-E4B-it.litertlm" else "gemma-4-E2B-it.litertlm"
+    private val modelUrl get() = "https://huggingface.co/litert-community/gemma-4-${if (big()) "E4B" else "E2B"}-it-litert-lm/resolve/main/$modelName"
+    private fun minBytes() = if (big()) 3_500_000_000L else 2_400_000_000L
+    private fun sizeText() = if (big()) "약 3.7GB" else "약 2.6GB"
     private val downloads by lazy { getSystemService(DownloadManager::class.java) }
     private val poller = object : Runnable {
         override fun run() {
@@ -61,12 +65,12 @@ class MainActivity : Activity() {
     }
 
     private fun modelFile() = File(getExternalFilesDir(null), modelName)
-    private fun modelReady() = modelFile().let { it.exists() && it.length() > 2_400_000_000L } && downloadState() == null
+    private fun modelReady() = modelFile().let { it.exists() && it.length() > minBytes() } && downloadState() == null
 
     // 내려받는 중이면 (상태, 받은 바이트, 전체 바이트), 아니면 null
     private fun downloadState(): Triple<Int, Long, Long>? {
         val id = prefs.getLong("dl", -1L)
-        if (id < 0) return null
+        if (id < 0 || prefs.getString("dl_model", "e2b") != prefs.getString("omodel", "e2b")) return null
         downloads.query(DownloadManager.Query().setFilterById(id))?.use { c ->
             if (!c.moveToFirst()) return null
             val status = c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
@@ -93,14 +97,15 @@ class MainActivity : Activity() {
                 "내려받는 중 $pct% (${state.second / 1_000_000}MB / ${state.third / 1_000_000}MB)$paused"
             }
             modelReady() -> "준비 완료 (${modelFile().length() / 1_000_000}MB)"
-            else -> "모델이 없어요. 약 2.6GB를 받아야 해요."
+            else -> "모델이 없어요. ${sizeText()}를 받아야 해요."
         }
     }
 
     private fun modelCard(): LinearLayout {
         val card = card()
         card.addView(label("오프라인 번역 모델", 17f, p.text, true))
-        card.addSpaced(label("Gemma 4 E2B · Google · Apache-2.0 라이선스\n저장 공간 약 2.6GB, 램 8GB 이상 권장", 13f, p.sub), 4)
+        card.addSpaced(segmentRow("omodel", "e2b", listOf("e2b" to "E2B 빠름", "e4b" to "E4B 정확")), 10)
+        card.addSpaced(label("Gemma 4 · Google · Apache-2.0 라이선스\n저장 공간 ${sizeText()}. E4B는 더 정확하지만 느리고 램을 더 써요(8GB 이상 권장).", 13f, p.sub), 8)
         val status = label("", 15f, p.text)
         modelStatus = status
         card.addSpaced(status, 10)
@@ -124,7 +129,7 @@ class MainActivity : Activity() {
                     .setTitle("망가렌즈 오프라인 모델")
                     .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE)
                     .setDestinationInExternalFilesDir(this, null, modelName)
-                prefs.edit().putLong("dl", downloads.enqueue(request)).apply()
+                prefs.edit().putLong("dl", downloads.enqueue(request)).putString("dl_model", prefs.getString("omodel", "e2b")).apply()
             }
             render()
             ui.post(poller)

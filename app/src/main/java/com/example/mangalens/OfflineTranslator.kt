@@ -38,6 +38,7 @@ class OfflineTranslator(
         if (lang == "ja") TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
         else TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     private var llm: Engine? = null
+    private val recent = ArrayDeque<String>()
 
     /** 모델을 미리 메모리에 올려 첫 번역을 빠르게 합니다. */
     suspend fun warmUp() { loadEngine() }
@@ -88,15 +89,30 @@ class OfflineTranslator(
 
     private suspend fun translateAll(sources: List<String>): List<String> = withContext(Dispatchers.IO) {
         val engine = loadEngine()
-        val prompt = "You are a professional manga translator. Translate each numbered line of " +
-            (if (lang == "ja") "Japanese" else "English") +
-            " manga dialogue below into natural, colloquial Korean with correct word spacing (띄어쓰기). " +
-            "All lines come from the same page, so keep names and speech style consistent. " +
-            "Keep each translation short. Output ONLY a JSON array of Korean strings, in the same order, " +
-            "with exactly ${sources.size} items.\n\n" +
+        val source = if (lang == "ja") "Japanese" else "English"
+        val context = if (recent.isEmpty()) "" else
+            "Earlier lines from this story (keep names and speech style consistent):\n" +
+                recent.joinToString("\n") { "- $it" } + "\n\n"
+        val prompt = "You are an expert $source-to-Korean manga localizer working for an official Korean publisher.\n" +
+            "Below are numbered lines of dialogue from ONE manga page, read by OCR in reading order. " +
+            "The OCR may contain small mistakes (wrong characters, stray symbols); infer the intended words from the context.\n\n" +
+            "Rules:\n" +
+            "- Translate the meaning and the feeling, not word by word. Write what a native Korean would really say.\n" +
+            "- Use natural colloquial Korean. Pick 반말 or 존댓말 from the situation and keep it consistent for the same speaker.\n" +
+            "- Keep correct Korean word spacing (띄어쓰기). Keep \"…\", \"!\" and \"?\" where the original has them.\n" +
+            "- Keep every line short enough for a speech bubble. No explanations, no notes, no romanization.\n" +
+            "- Output ONLY a JSON array of exactly ${sources.size} Korean strings, in the same order as the lines.\n\n" +
+            "Examples:\n" +
+            "1. まさかもう… => \"설마 벌써…\"\n" +
+            "2. 早く着きすぎたな… => \"너무 일찍 왔네…\"\n" +
+            "3. えっ… => \"어…?\"\n" +
+            "4. とても嬉しかった => \"정말 기뻤어\"\n" +
+            "5. ありがとう => \"고마워\"\n\n" +
+            context +
+            "Lines:\n" +
             sources.mapIndexed { i, s -> "${i + 1}. $s" }.joinToString("\n")
         val reply = engine
-            .createConversation(ConversationConfig(samplerConfig = SamplerConfig(topK = 10, topP = 0.95, temperature = 0.3)))
+            .createConversation(ConversationConfig(samplerConfig = SamplerConfig(topK = 10, topP = 0.95, temperature = 0.2)))
             .use { it.sendMessage(prompt).toString() }
 
         val start = Regex("\\[\\s*\"").find(reply)?.range?.first
@@ -104,7 +120,12 @@ class OfflineTranslator(
         val end = matchingBracket(reply, start)
         if (end < 0) throw EmptyResult("오프라인 번역 결과가 잘렸어요: ${reply.take(80)}")
         val array = JSONArray(reply.substring(start, end + 1))
-        List(sources.size) { array.optString(it) }
+        val result = List(sources.size) { array.optString(it).trim() }
+        result.filter { it.isNotEmpty() }.forEach {
+            recent.addLast(it)
+            if (recent.size > 6) recent.removeFirst()
+        }
+        result
     }
 
     private fun matchingBracket(s: String, start: Int): Int {
