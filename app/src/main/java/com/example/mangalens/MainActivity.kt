@@ -47,7 +47,10 @@ class MainActivity : Activity() {
     }
 
     // 실행 중인 번역에 바뀐 설정(모드·키·언어 등)을 바로 알려 줍니다. 화면 공유를 다시 할 필요가 없어요.
+    private var skipPush = false
     private fun pushConfig() {
+        // 방금 번역을 시작했다면 서비스가 이미 최신 설정을 읽었으니 다시 보내지 않습니다.
+        if (skipPush) { skipPush = false; return }
         if (!OverlayService.running) return
         runCatching {
             startService(Intent(this, OverlayService::class.java).setAction(OverlayService.ACTION_CONFIG))
@@ -309,6 +312,7 @@ class MainActivity : Activity() {
                 .putExtra("code", resultCode)
                 .putExtra("data", data)
         )
+        skipPush = true
         moveTaskToBack(true)
     }
 }

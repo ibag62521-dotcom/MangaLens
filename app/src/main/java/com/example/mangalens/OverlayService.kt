@@ -70,6 +70,9 @@ class OverlayService : Service() {
     private var reader: ImageReader? = null
     private var frame: Bitmap? = null
     private var loop: Job? = null
+    @Volatile private var liveItems: List<OcrItem>? = null
+    private var startedAt = 0L
+    private var frameCheckedAt = 0L
 
     // 이미 번역한 페이지는 저장해 두었다가, 다시 보면 요청 없이 바로 보여줍니다.
     private class Cached(val lang: String, val sig: IntArray, val bubbles: List<Bubble>)
@@ -115,6 +118,7 @@ class OverlayService : Service() {
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, null, null, handler
         )
         running = true
+        startedAt = SystemClock.elapsedRealtime()
         applyConfig(true)
         attachReader()
         addButton()
@@ -282,6 +286,12 @@ class OverlayService : Service() {
             var staleCount = 0
             while (isActive) {
                 delay(250)
+                // 시작 직후 첫 화면이 안 들어오는 경우를 대비합니다. 화면이 안 바뀌면 캡처가 멈춰 있을 수 있어서, 프레임이 없으면 캡처를 다시 연결합니다.
+                if (frame == null && SystemClock.elapsedRealtime() - frameCheckedAt > 1500) {
+                    frameCheckedAt = SystemClock.elapsedRealtime()
+                    runCatching { attachReader() }
+                    if (SystemClock.elapsedRealtime() - startedAt > 4000) toast("화면을 가져오는 중이에요…")
+                }
                 if (reset) {
                     reset = false
                     done = null
@@ -333,9 +343,10 @@ class OverlayService : Service() {
                     val useOffline = mode == "offline" ||
                         (local != null && (!engine.hasUsable() || engine.nextAvailable() > SystemClock.elapsedRealtime()))
                     val parallel = !useOffline && (mode == "fast" || mode == "quality")
+                    liveItems = null
                     val ocrJob = scope.async {
                         try {
-                            scanner?.scan(shot, crop)
+                            scanner?.scan(shot, crop).also { liveItems = it }
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
@@ -360,7 +371,9 @@ class OverlayService : Service() {
                     }
                     val scene = if (mode == "auto") (if (tier == Tier.LIGHT) "단순한 장면" else "복잡한 장면") else ""
 
-                    val sink: suspend (Bubble) -> Unit = { bubble ->
+                    val sink: suspend (Bubble) -> Unit = { raw ->
+                        // 모델이 알려 준 위치는 약간 어긋날 수 있어서, 기기가 찾은 글자 영역까지 넓혀 원문이 삐져나오지 않게 합니다.
+                        val bubble = snap(raw, liveItems)
                         count++
                         collected.add(bubble)
                         // 번역하는 사이 화면이 넘어갔다면 중단합니다.
@@ -399,20 +412,20 @@ class OverlayService : Service() {
                     if (parallel) items = ocrJob.await()
                     val ready = items
                     if (ready != null && label != "오프라인(Gemma 4)" && collected.isNotEmpty()) {
+                        // 모델이 빠뜨린 글자를 기기가 찾은 글자와 대조합니다. 겹침이 아니라 '중심이 말풍선 안에 있는지'로 판단해
+                        // 위치가 조금 어긋난 것을 빠진 것으로 오해하지 않게 합니다.
                         val missing = ready.filter { item ->
-                            val area = item.box.width().toLong() * item.box.height()
-                            collected.none { b ->
-                                val r = Rect(item.box)
-                                r.intersect(b.box) && r.width().toLong() * r.height() > 0.25 * minOf(area, b.box.width().toLong() * b.box.height())
+                            item.source.length >= 2 && collected.none { b ->
+                                val wide = Rect(b.box).apply { inset(-b.box.width() / 4, -b.box.height() / 4) }
+                                wide.contains(item.box.centerX(), item.box.centerY()) || Rect(item.box).intersect(b.box)
                             }
                         }
-                        if (missing.isNotEmpty()) {
+                        // 너무 많이 '빠졌다'고 나오면 위치 계산이 틀린 것이니 보충하지 않습니다.
+                        if (missing.isNotEmpty() && missing.size <= maxOf(3, ready.size / 3)) {
+                            val have = collected.map { it.text }.toSet()
+                            val extra: suspend (Bubble) -> Unit = { b -> if (b.text !in have) sink(b) }
                             try {
-                                try {
-                                    engine.translate(shot, crop, { missing }, Tier.STRONG, sink, hybridOnly = true)
-                                } catch (e: ApiException) {
-                                    if (local != null) local.translate(missing, sink) else throw e
-                                }
+                                engine.translate(shot, crop, { missing }, Tier.STRONG, extra, hybridOnly = true, maxTries = 1)
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (e: Stale) {
@@ -466,6 +479,17 @@ class OverlayService : Service() {
                 }
             }
         }
+    }
+
+    private fun snap(b: Bubble, items: List<OcrItem>?): Bubble {
+        if (items.isNullOrEmpty()) return b
+        val area = Rect(b.box).apply { inset(-b.box.width() / 10, -b.box.height() / 10) }
+        val inside = items.filter { area.contains(it.box.centerX(), it.box.centerY()) }
+        if (inside.isEmpty()) return b
+        val union = Rect(b.box)
+        inside.forEach { union.union(it.box) }
+        val glyphs = inside.map { it.glyph }.sorted()
+        return Bubble(union, b.text, glyphs[glyphs.size / 2], inside.count { it.vertical } * 2 > inside.size, inside[0].background)
     }
 
     private fun setPaused(value: Boolean) {

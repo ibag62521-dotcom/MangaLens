@@ -143,9 +143,10 @@ class MangaTranslator {
     fun nextAvailable(): Long =
         CANDIDATES.filter { usable(it) }.minOfOrNull { blockedUntil[it.id] ?: 0L } ?: Long.MAX_VALUE
 
-    suspend fun translate(bitmap: Bitmap, crop: Rect, itemsOf: suspend () -> List<OcrItem>, tier: Tier, onBubble: suspend (Bubble) -> Unit, hybridOnly: Boolean = false) {
+    suspend fun translate(bitmap: Bitmap, crop: Rect, itemsOf: suspend () -> List<OcrItem>, tier: Tier, onBubble: suspend (Bubble) -> Unit, hybridOnly: Boolean = false, maxTries: Int = 99) {
         val order = (if (tier == Tier.LIGHT) LIGHT_ORDER else STRONG_ORDER).mapNotNull { id -> CANDIDATES.firstOrNull { it.id == id } }
         var tried = false
+        var attempts = 0
         var empty: EmptyResult? = null
         for (c in order) {
             if (!usable(c)) continue
@@ -153,6 +154,8 @@ class MangaTranslator {
             val items = if (c.provider == "gemini") emptyList() else itemsOf()
             if (c.provider != "gemini" && items.isEmpty()) continue
             if (hybridOnly && c.provider == "gemini") continue // 빠뜨린 글자만 다시 번역할 때는 위치를 이미 알고 있습니다 // 위치를 모르면 Gemini만 가능
+            if (attempts >= maxTries) break
+            attempts++
             tried = true
             try {
                 if (c.provider == "gemini") {
