@@ -75,6 +75,7 @@ class MangaTranslator(private val lang: String, private val key: String, mode: S
     /** 말풍선이 하나 완성될 때마다 onBubble을 (메인 스레드에서) 부릅니다. */
     suspend fun translate(bitmap: Bitmap, onBubble: suspend (Bubble) -> Unit) {
         var limited: ApiException? = null
+        var empty: EmptyResult? = null
         for (model in models) {
             if (model in missing) continue
             if ((blockedUntil[model] ?: 0L) > SystemClock.elapsedRealtime()) continue
@@ -99,8 +100,13 @@ class MangaTranslator(private val lang: String, private val key: String, mode: S
                     }
                     else -> throw e
                 }
+            } catch (e: EmptyResult) {
+                // 이 모델이 쓸모없는 답을 줬으니 잠시 쉬고 다음 모델로 넘어갑니다.
+                blockedUntil[model] = SystemClock.elapsedRealtime() + 60_000L
+                empty = e
             }
         }
+        if (empty != null && limited == null) throw empty
         throw if (limited != null) ApiException(429, "모든 무료 모델의 한도를 사용했어요")
         else ApiException(429, "사용할 수 있는 모델이 없어요")
     }

@@ -131,7 +131,8 @@ class OverlayService : Service() {
 
     // 상태 표시줄, 떠 있는 버튼, 번역 말풍선이 있는 칸은 비교에서 뺍니다.
     private fun changed(a: IntArray, b: IntArray, width: Int, height: Int): Boolean {
-        val ignored = bubbleRects + listOfNotNull(buttonRect())
+        val ignored = bubbleRects + listOfNotNull(buttonRect()) +
+            (if (chip != null) listOf(Rect(0, 0, 100000, dp(90))) else emptyList())
         var total = 0
         var different = 0
         for (row in 2 until ROWS) for (col in 0 until COLS) {
@@ -177,7 +178,10 @@ class OverlayService : Service() {
                 nextRequest = SystemClock.elapsedRealtime() + 3000
                 button?.text = "…"
                 try {
+                    val started = SystemClock.elapsedRealtime()
+                    var count = 0
                     engine.translate(shot) { bubble ->
+                        count++
                         // 번역하는 사이 화면이 넘어갔다면 중단합니다.
                         val latest = frame
                         if (staleCount < 2 && latest != null && changed(now, signature(latest), shot.width, shot.height)) throw Stale()
@@ -189,6 +193,7 @@ class OverlayService : Service() {
                     }
                     done = now
                     staleCount = 0
+                    toast("${engine.lastModel} · 말풍선 ${count}개 · ${(SystemClock.elapsedRealtime() - started) / 100 / 10.0}초")
                 } catch (e: Stale) {
                     staleCount++
                     if (staleCount >= 2) toast("화면이 계속 바뀌는 것으로 보여 변화 감지를 잠시 끕니다")
@@ -352,7 +357,33 @@ class OverlayService : Service() {
         bubbleRects.clear()
     }
 
-    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+    // 토스트는 금방 사라져서, 상태를 화면 위쪽에 잠시 띄웁니다. (터치는 통과)
+    private var chip: TextView? = null
+    private val hideChip = Runnable {
+        chip?.let { runCatching { wm.removeView(it) } }
+        chip = null
+    }
+
+    private fun toast(s: String) {
+        handler.removeCallbacks(hideChip)
+        val view = chip ?: TextView(this).apply {
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            background = rounded(Color.parseColor("#CC1C1C1E"), 10)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            maxLines = 4
+            val lp = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                PixelFormat.TRANSLUCENT
+            ).apply { gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL; y = dp(6) }
+            wm.addView(this, lp)
+            chip = this
+        }
+        view.text = s
+        handler.postDelayed(hideChip, 10000)
+    }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
