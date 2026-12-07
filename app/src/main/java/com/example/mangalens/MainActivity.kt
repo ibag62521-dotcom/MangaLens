@@ -221,9 +221,11 @@ class MainActivity : Activity() {
         ).forEach { (pref, name, link) ->
             root.addSpaced(label(name, 13f, p.text, true), 14)
             val field = EditText(this).apply {
-                hint = "키를 붙여 넣으세요"
+                hint = if (pref == "key") "키를 붙여 넣으세요\n여러 개면 한 줄에 하나씩 적어요" else "키를 붙여 넣으세요"
                 setText(prefs.getString(pref, ""))
-                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                minLines = if (pref == "key") 3 else 1
+                gravity = Gravity.TOP
                 textSize = 15f
                 setTextColor(p.text)
                 setHintTextColor(p.sub)
@@ -242,7 +244,7 @@ class MainActivity : Activity() {
                 setOnClickListener { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://$link"))) }
             }, 6)
         }
-        root.addSpaced(label("키는 이 폰에만 저장돼요. 모델이 한도에 걸리면 다음 모델·다음 서비스로 자동으로 넘어가요.", 13f, p.sub), 8)
+        root.addSpaced(label("키는 이 폰에만 저장돼요. Gemini 키는 서로 다른 구글 프로젝트에서 여러 개 만들어 한 줄에 하나씩 적으세요. 앞의 키 한도가 차면 다음 키로, 모든 Gemini 키가 차면 다른 서비스로 넘어가요.", 13f, p.sub), 8)
 
         val guide = card()
         guide.addView(label("사용 방법", 17f, p.text, true))

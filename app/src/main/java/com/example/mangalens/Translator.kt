@@ -27,6 +27,11 @@ private class Candidate(val provider: String, val model: String) {
     val id get() = "$provider:$model"
 }
 
+// 같은 모델이라도 키마다 한도가 따로 있어서, (모델, 키 번호) 한 쌍을 하나로 셉니다.
+private class Slot(val c: Candidate, val k: Int) {
+    val id get() = "${c.id}#$k"
+}
+
 // 그림을 읽을 수 있고 무료 사용량이 있는 모델들. 모델 이름이 바뀌었거나 이 키로 못 쓰면 알아서 건너뜁니다.
 private val CANDIDATES = listOf(
     Candidate("gemini", "gemini-3.5-flash-lite"),
@@ -106,7 +111,7 @@ class ObjectExtractor {
  */
 class MangaTranslator {
     private var lang = "ja"
-    private var keys: Map<String, String> = emptyMap()
+    private var keys: Map<String, List<String>> = emptyMap()
     private var glossary = ""
 
     private val blockedUntil = HashMap<String, Long>()
@@ -122,7 +127,7 @@ class MangaTranslator {
     var lastModel = ""
         private set
 
-    fun update(lang: String, keys: Map<String, String>, glossary: String) {
+    fun update(lang: String, keys: Map<String, List<String>>, glossary: String) {
         if (keys != this.keys) badKey.clear() // 키를 바꿨으면 다시 시도합니다.
         if (lang != this.lang) learned.clear()
         this.lang = lang
@@ -136,15 +141,20 @@ class MangaTranslator {
         return all
     }
 
-    private fun usable(c: Candidate) =
-        !keys[c.provider].isNullOrBlank() && c.id !in missing && c.provider !in badKey
+    private fun keyCount(provider: String) = keys[provider]?.size ?: 0
 
-    /** 지금 시도해 볼 수 있는 모델이 하나라도 있는지(키가 있고 막히지 않았는지) */
-    fun hasUsable() = CANDIDATES.any { usable(it) }
+    private fun usable(c: Candidate, k: Int) =
+        !keys[c.provider]?.getOrNull(k).isNullOrBlank() && c.id !in missing && "${c.provider}#$k" !in badKey
 
-    /** 모든 모델이 한도에 걸렸을 때, 가장 빨리 풀리는 시각 */
+    private fun allSlots() = CANDIDATES.flatMap { c -> (0 until keyCount(c.provider)).map { Slot(c, it) } }
+        .filter { usable(it.c, it.k) }
+
+    /** 지금 시도해 볼 수 있는 모델·키가 하나라도 있는지(키가 있고 막히지 않았는지) */
+    fun hasUsable() = allSlots().isNotEmpty()
+
+    /** 모든 모델·키가 한도에 걸렸을 때, 가장 빨리 풀리는 시각 */
     fun nextAvailable(): Long =
-        CANDIDATES.filter { usable(it) }.minOfOrNull { blockedUntil[it.id] ?: 0L } ?: Long.MAX_VALUE
+        allSlots().minOfOrNull { blockedUntil[it.id] ?: 0L } ?: Long.MAX_VALUE
 
     suspend fun translate(bitmap: Bitmap, crop: Rect, itemsOf: suspend () -> List<OcrItem>, tier: Tier, onBubble: suspend (Bubble) -> Unit, hybridOnly: Boolean = false, maxTries: Int = 99, hints: List<OcrItem>? = null) {
         this.hints = hints?.takeIf { it.isNotEmpty() }
@@ -153,9 +163,17 @@ class MangaTranslator {
         var tried = false
         var attempts = 0
         var empty: EmptyResult? = null
-        for (c in order) {
-            if (!usable(c)) continue
-            if ((blockedUntil[c.id] ?: 0L) > SystemClock.elapsedRealtime()) continue
+        // 제미나이는 키 하나의 모든 모델을 먼저 쓰고, 한도가 차면 다음 키로 넘어갑니다. 다른 서비스는 제미나이 키가 모두 막힌 뒤에 씁니다.
+        val geminiOrder = order.filter { it.provider == "gemini" }
+        val slots = buildList {
+            for (k in 0 until keyCount("gemini")) geminiOrder.forEach { add(Slot(it, k)) }
+            order.filter { it.provider != "gemini" }.forEach { c -> for (k in 0 until keyCount(c.provider)) add(Slot(c, k)) }
+        }
+        for (s in slots) {
+            val c = s.c
+            if (!usable(c, s.k)) continue
+            if ((blockedUntil[s.id] ?: 0L) > SystemClock.elapsedRealtime()) continue
+            val key = keys[c.provider]?.getOrNull(s.k).orEmpty()
             val items = if (c.provider == "gemini") emptyList() else itemsOf()
             if (c.provider != "gemini" && items.isEmpty()) continue
             if (hybridOnly && c.provider == "gemini") continue // 빠뜨린 글자만 다시 번역할 때는 위치를 이미 알고 있습니다 // 위치를 모르면 Gemini만 가능
@@ -165,23 +183,23 @@ class MangaTranslator {
             try {
                 if (c.provider == "gemini") {
                     try {
-                        geminiRequest(c, bitmap, crop, onBubble, c.id !in plain)
+                        geminiRequest(c, key, bitmap, crop, onBubble, c.id !in plain)
                     } catch (e: ApiException) {
                         // 생각 수준 설정을 모르는 모델이면 설정 없이 다시 보냅니다.
                         if (e.code == 400 && c.id !in plain && e.message.orEmpty().contains("thinking", true)) {
                             plain.add(c.id)
-                            geminiRequest(c, bitmap, crop, onBubble, false)
+                            geminiRequest(c, key, bitmap, crop, onBubble, false)
                         } else throw e
                     }
                 } else {
-                    hybridRequest(c, bitmap, crop, items, onBubble)
+                    hybridRequest(c, key, bitmap, crop, items, onBubble)
                 }
                 lastModel = "${PROVIDER_NAMES[c.provider]} ${c.model.substringAfterLast('/')}"
                 return
             } catch (e: ApiException) {
-                classify(c, e)
+                classify(s, e)
             } catch (e: EmptyResult) {
-                blockedUntil[c.id] = SystemClock.elapsedRealtime() + 60_000L
+                blockedUntil[s.id] = SystemClock.elapsedRealtime() + 60_000L
                 empty = e
             }
         }
@@ -191,23 +209,24 @@ class MangaTranslator {
         throw ApiException(429, "모든 무료 모델의 한도를 사용했어요")
     }
 
-    private fun classify(c: Candidate, e: ApiException) {
+    private fun classify(s: Slot, e: ApiException) {
+        val c = s.c
         val message = e.message.orEmpty()
         val name = PROVIDER_NAMES[c.provider] ?: c.provider
         when {
             e.code == 429 -> {
                 val daily = message.contains("day", true) || message.contains("daily", true)
-                blockedUntil[c.id] = SystemClock.elapsedRealtime() +
+                blockedUntil[s.id] = SystemClock.elapsedRealtime() +
                     if (daily) (if (c.provider == "gemini") untilPacificMidnight() else 6 * 3600_000L) else 65_000L
             }
             e.code == 401 || (e.code == 403 && (c.provider != "gemini" || message.contains("key", true))) ||
                 (e.code == 400 && c.provider == "gemini" && message.contains("key", true)) -> {
-                badKey.add(c.provider)
-                notices.add("$name 키를 확인해 주세요 ($message)")
+                badKey.add("${c.provider}#${s.k}")
+                notices.add("$name 키 ${s.k + 1}번을 확인해 주세요 ($message)")
             }
             e.code == 400 || e.code == 403 || e.code == 404 || e.code == 422 -> missing.add(c.id) // 이 키로는 못 쓰는 모델
-            e.code in 500..599 -> blockedUntil[c.id] = SystemClock.elapsedRealtime() + 30_000L
-            else -> blockedUntil[c.id] = SystemClock.elapsedRealtime() + 60_000L
+            e.code in 500..599 -> blockedUntil[s.id] = SystemClock.elapsedRealtime() + 30_000L
+            else -> blockedUntil[s.id] = SystemClock.elapsedRealtime() + 60_000L
         }
     }
 
@@ -359,7 +378,7 @@ class MangaTranslator {
         """.trimIndent()
     }
 
-    private suspend fun geminiRequest(c: Candidate, bitmap: Bitmap, crop: Rect, onBubble: suspend (Bubble) -> Unit, fast: Boolean) =
+    private suspend fun geminiRequest(c: Candidate, apiKey: String, bitmap: Bitmap, crop: Rect, onBubble: suspend (Bubble) -> Unit, fast: Boolean) =
         withContext(Dispatchers.IO) {
             val image = encode(bitmap, crop)
             val parts = JSONArray()
@@ -380,7 +399,7 @@ class MangaTranslator {
                 http.readTimeout = 30000
                 http.doOutput = true
                 http.setRequestProperty("Content-Type", "application/json")
-                http.setRequestProperty("x-goog-api-key", keys["gemini"].orEmpty())
+                http.setRequestProperty("x-goog-api-key", apiKey)
                 http.outputStream.use { it.write(body.toString().toByteArray()) }
                 if (http.responseCode != 200) {
                     val error = http.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
@@ -525,7 +544,7 @@ class MangaTranslator {
     // ---------------- 그 밖의 서비스: 기기가 찾은 위치에 번역만 받아 옵니다 ----------------
 
     private suspend fun hybridRequest(
-        c: Candidate, bitmap: Bitmap, crop: Rect, items: List<OcrItem>, onBubble: suspend (Bubble) -> Unit
+        c: Candidate, apiKey: String, bitmap: Bitmap, crop: Rect, items: List<OcrItem>, onBubble: suspend (Bubble) -> Unit
     ) = withContext(Dispatchers.IO) {
         val image = encode(bitmap, crop)
         val prompt = checkedPrompt(lang, items, fullGlossary(), recent.toList())
@@ -547,7 +566,7 @@ class MangaTranslator {
             http.readTimeout = 40000
             http.doOutput = true
             http.setRequestProperty("Content-Type", "application/json")
-            http.setRequestProperty("Authorization", "Bearer ${keys[c.provider].orEmpty()}")
+            http.setRequestProperty("Authorization", "Bearer $apiKey")
             http.setRequestProperty("Accept", "text/event-stream")
             http.outputStream.use { it.write(body.toString().toByteArray()) }
             if (http.responseCode != 200) {

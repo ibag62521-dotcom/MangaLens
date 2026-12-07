@@ -140,12 +140,14 @@ class OverlayService : Service() {
         lang = prefs.getString("lang", "ja") ?: "ja"
         mode = prefs.getString("mode", "auto") ?: "auto"
         val glossary = prefs.getString("glossary", "").orEmpty()
+        // 키는 공백·줄바꿈·쉼표로 여러 개 적을 수 있습니다. 앞에 적은 키부터 쓰고, 한도가 차면 다음 키로 넘어갑니다.
+        fun list(name: String) = prefs.getString(name, "").orEmpty().split(Regex("[\\s,;]+")).filter { it.length > 8 }.distinct()
         val keys = mapOf(
-            "gemini" to prefs.getString("key", "").orEmpty(),
-            "groq" to prefs.getString("key_groq", "").orEmpty(),
-            "mistral" to prefs.getString("key_mistral", "").orEmpty(),
-            "github" to prefs.getString("key_github", "").orEmpty(),
-            "openrouter" to prefs.getString("key_openrouter", "").orEmpty()
+            "gemini" to list("key"),
+            "groq" to list("key_groq"),
+            "mistral" to list("key_mistral"),
+            "github" to list("key_github"),
+            "openrouter" to list("key_openrouter")
         )
         (cloud ?: MangaTranslator().also { cloud = it }).update(lang, keys, glossary)
         if (scanner == null || scannerLang != lang) {
