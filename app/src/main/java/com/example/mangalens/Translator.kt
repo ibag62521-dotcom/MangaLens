@@ -114,6 +114,7 @@ class MangaTranslator {
     private val badKey = HashSet<String>()
     private val plain = HashSet<String>() // thinkingConfig를 못 쓰는 Gemini 모델
     private val recent = ArrayDeque<String>()
+    @Volatile private var tier = Tier.LIGHT
     @Volatile private var hints: List<OcrItem>? = null // 기기가 먼저 읽은 글자(번호 붙여 모델에 참고로 전달)
     @Volatile private var encoded: Triple<Bitmap, Rect, String>? = null
     private val learned = LinkedHashMap<String, String>() // 앞 페이지에서 알아낸 인물 이름 (원문=한글)
@@ -147,6 +148,7 @@ class MangaTranslator {
 
     suspend fun translate(bitmap: Bitmap, crop: Rect, itemsOf: suspend () -> List<OcrItem>, tier: Tier, onBubble: suspend (Bubble) -> Unit, hybridOnly: Boolean = false, maxTries: Int = 99, hints: List<OcrItem>? = null) {
         this.hints = hints?.takeIf { it.isNotEmpty() }
+        this.tier = tier
         val order = (if (tier == Tier.LIGHT) LIGHT_ORDER else STRONG_ORDER).mapNotNull { id -> CANDIDATES.firstOrNull { it.id == id } }
         var tried = false
         var attempts = 0
@@ -330,6 +332,12 @@ class MangaTranslator {
             - Personal names: furigana is printed per kanji, so read ALL of it in order and never drop a syllable
               (e.g. 薫子 with かおる above 薫 and こ above 子 => かおるこ => 카오루코, NOT 카오코; 昴 with すばる => 스바루).
               Write names the way official Korean releases do and keep them identical on every page.
+            - Accuracy first: translate exactly what is written. Do not add, drop or soften anything. Keep negations, questions,
+              tense and who-does-what-to-whom correct; when the subject is omitted, infer it from the surrounding bubbles and the picture.
+            - Honorifics: さん → ~씨, くん → ~군, ちゃん → ~짱/~양 style as official Korean releases do, 先輩 → 선배, 先生 → 선생님. Keep each character's
+              names, nicknames and ways of addressing others consistent.
+            - Idioms, set phrases and wordplay: use the natural Korean equivalent instead of a literal translation.
+            - Before answering, re-check every item against the image once: wrong words, missing parts, and Japanese left untranslated are errors.
             - Do not invent text. Do not output the same bubble twice.
             $ocr$names$context
 
@@ -359,9 +367,9 @@ class MangaTranslator {
                 .put(JSONObject().put("text", geminiPrompt()))
             val body = JSONObject()
                 .put("contents", JSONArray().put(JSONObject().put("parts", parts)))
-                .put("generationConfig", JSONObject().put("responseMimeType", "application/json").apply {
+                .put("generationConfig", JSONObject().put("responseMimeType", "application/json").put("temperature", 0.2).put("topP", 0.9).apply {
                     // 번역에는 깊은 추론이 필요 없으니 생각 시간을 최소로 해서 빠르게 받습니다.
-                    if (fast) put("thinkingConfig", JSONObject().put("thinkingLevel", "minimal"))
+                    if (fast) put("thinkingConfig", JSONObject().put("thinkingLevel", if (tier == Tier.STRONG) "low" else "minimal"))
                 })
 
             val url = URL("https://generativelanguage.googleapis.com/v1beta/models/${c.model}:streamGenerateContent?alt=sse")
