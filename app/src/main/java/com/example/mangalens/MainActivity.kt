@@ -220,13 +220,19 @@ class MainActivity : Activity() {
             Triple("key_openrouter", "OpenRouter", "openrouter.ai/keys")
         ).forEach { (pref, name, link) ->
             root.addSpaced(label(name, 13f, p.text, true), 14)
+            if (pref == "key") {
+                root.addSpaced(label("위에서부터 차례로 써요. 한도가 차면 다음 키로 넘어가요.", 13f, p.sub), 2)
+                root.addSpaced(geminiKeyBox(), 8)
+                root.addSpaced(label("키 발급받기 ($link)", 14f, p.blue).apply {
+                    setOnClickListener { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://$link"))) }
+                }, 8)
+                return@forEach
+            }
             val field = EditText(this).apply {
-                hint = if (pref == "key") "키를 붙여 넣으세요\n여러 개면 한 줄에 하나씩 적어요" else "키를 붙여 넣으세요"
+                hint = "키를 붙여 넣으세요"
                 setText(prefs.getString(pref, ""))
                 inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
-                minLines = if (pref == "key") 3 else 1
-                gravity = Gravity.TOP
-                textSize = 15f
+                                textSize = 15f
                 setTextColor(p.text)
                 setHintTextColor(p.sub)
                 background = rounded(p.card, 12)
@@ -244,7 +250,7 @@ class MainActivity : Activity() {
                 setOnClickListener { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://$link"))) }
             }, 6)
         }
-        root.addSpaced(label("키는 이 폰에만 저장돼요. Gemini 키는 서로 다른 구글 프로젝트에서 여러 개 만들어 한 줄에 하나씩 적으세요. 앞의 키 한도가 차면 다음 키로, 모든 Gemini 키가 차면 다른 서비스로 넘어가요.", 13f, p.sub), 8)
+        root.addSpaced(label("키는 이 폰에만 저장돼요. Gemini 키는 서로 다른 구글 프로젝트에서 여러 개 만들어 추가하세요. 모든 Gemini 키의 한도가 차면 다른 서비스로 넘어가요.", 13f, p.sub), 8)
 
         val guide = card()
         guide.addView(label("사용 방법", 17f, p.text, true))
@@ -261,6 +267,72 @@ class MainActivity : Activity() {
             setBackgroundColor(p.bg)
             addView(root)
         })
+    }
+
+    // Gemini 키: 키마다 번호가 붙은 카드 한 줄씩. 위에서부터 차례로 쓰고, 한도가 차면 다음 키로 넘어갑니다.
+    private fun geminiKeyBox(): LinearLayout {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val rows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        fun fields() = (0 until rows.childCount).map { ((rows.getChildAt(it) as LinearLayout).getChildAt(1) as EditText) }
+        fun save() {
+            prefs.edit().putString("key", fields().map { it.text.toString().trim() }.filter { it.isNotEmpty() }.joinToString("\n")).apply()
+        }
+        fun renumber() {
+            for (i in 0 until rows.childCount) ((rows.getChildAt(i) as LinearLayout).getChildAt(0) as TextView).text = "${i + 1}"
+        }
+        fun addRow(value: String): EditText {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = rounded(p.card, 12)
+                setPadding(dp(12), dp(6), dp(6), dp(6))
+            }
+            val badge = label("", 13f, android.graphics.Color.WHITE, true).apply {
+                gravity = Gravity.CENTER
+                background = rounded(p.blue, 13)
+            }
+            row.addView(badge, LinearLayout.LayoutParams(dp(26), dp(26)))
+            val field = EditText(this).apply {
+                setText(value)
+                hint = "키를 붙여 넣으세요"
+                isSingleLine = true
+                inputType = InputType.TYPE_CLASS_TEXT
+                textSize = 15f
+                setTextColor(p.text)
+                setHintTextColor(p.sub)
+                setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                setPadding(dp(12), dp(10), dp(8), dp(10))
+                addTextChangedListener(object : TextWatcher {
+                    override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                    override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                    override fun afterTextChanged(s: Editable?) = save()
+                })
+            }
+            row.addView(field, LinearLayout.LayoutParams(0, -2, 1f))
+            val remove = label("✕", 17f, p.red).apply {
+                gravity = Gravity.CENTER
+                setOnClickListener {
+                    rows.removeView(row)
+                    if (rows.childCount == 0) addRow("")
+                    renumber()
+                    save()
+                }
+            }
+            row.addView(remove, LinearLayout.LayoutParams(dp(40), dp(40)))
+            rows.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = if (rows.childCount == 0) 0 else dp(8) })
+            renumber()
+            return field
+        }
+        val saved = prefs.getString("key", "").orEmpty().split(Regex("[\\s,;]+")).filter { it.isNotBlank() }
+        if (saved.isEmpty()) addRow("") else saved.forEach { addRow(it) }
+        box.addView(rows)
+        box.addSpaced(label("＋ 키 추가", 15f, p.blue, true).apply {
+            gravity = Gravity.CENTER
+            background = rounded(p.card, 12)
+            setPadding(0, dp(12), 0, dp(12))
+            setOnClickListener { addRow("").requestFocus() }
+        }, 8)
+        return box
     }
 
     private fun segmentRow(key: String, default: String, items: List<Pair<String, String>>): LinearLayout {
