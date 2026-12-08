@@ -7,6 +7,8 @@ import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
 import com.google.ai.edge.litertlm.SamplerConfig
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
@@ -22,28 +24,44 @@ class OfflineTranslator(private val context: Context, private val modelPath: Str
     /** 모델을 미리 메모리에 올려 첫 번역을 빠르게 합니다. */
     suspend fun warmUp() { loadEngine() }
 
+    private val loadLock = Mutex()
+
     // GPU가 훨씬 빠르지만 일부 기기에서 죽을 수 있어요. 시작 전에 표시를 남기고, 표시가 남은 채 앱이 죽었다면 다음부터 CPU만 씁니다.
-    private suspend fun loadEngine(): Engine = withContext(Dispatchers.IO) {
-        llm ?: run {
-            if (prefs.getBoolean("gpu_pending", false)) {
-                prefs.edit().putBoolean("gpu", false).remove("gpu_pending").commit()
-            }
-            var engine: Engine? = null
-            if (prefs.getBoolean("gpu", true)) {
-                prefs.edit().putBoolean("gpu_pending", true).commit()
-                engine = try {
-                    Engine(EngineConfig(modelPath = modelPath, backend = Backend.GPU(), cacheDir = context.cacheDir.path))
+    // 미리 불러오기와 번역이 동시에 엔진을 만들면 충돌하므로 한 번에 하나만 만듭니다.
+    private suspend fun loadEngine(): Engine = loadLock.withLock {
+        withContext(Dispatchers.IO) {
+            llm ?: run {
+                if (prefs.getBoolean("gpu_pending", false)) {
+                    prefs.edit().putBoolean("gpu", false).remove("gpu_pending").commit()
+                }
+                var engine: Engine? = null
+                if (prefs.getBoolean("gpu", true)) {
+                    prefs.edit().putBoolean("gpu_pending", true).commit()
+                    engine = try {
+                        Engine(EngineConfig(modelPath = modelPath, backend = Backend.GPU(), cacheDir = context.cacheDir.path))
+                            .also { it.initialize() }
+                    } catch (e: Throwable) {
+                        prefs.edit().putBoolean("gpu", false).remove("gpu_pending").commit()
+                        null
+                    }
+                }
+                val ready = engine ?: try {
+                    Engine(EngineConfig(modelPath = modelPath, backend = Backend.CPU(), cacheDir = context.cacheDir.path))
                         .also { it.initialize() }
                 } catch (e: Throwable) {
-                    prefs.edit().putBoolean("gpu", false).remove("gpu_pending").commit()
-                    null
+                    // 이전에 만든 캐시가 맞지 않아 실패할 수 있어서, 캐시를 지우고 캐시 없이 다시 시도합니다.
+                    runCatching { context.cacheDir.listFiles()?.forEach { f -> f.deleteRecursively() } }
+                    try {
+                        Engine(EngineConfig(modelPath = modelPath, backend = Backend.CPU())).also { it.initialize() }
+                    } catch (e2: Throwable) {
+                        throw IllegalStateException(
+                            "오프라인 모델을 열지 못했어요. 앱에서 모델을 삭제한 뒤 다시 받아 주세요 (${e2.javaClass.simpleName})", e2
+                        )
+                    }
                 }
+                llm = ready
+                ready
             }
-            val ready = engine ?: Engine(
-                EngineConfig(modelPath = modelPath, backend = Backend.CPU(), cacheDir = context.cacheDir.path)
-            ).also { it.initialize() }
-            llm = ready
-            ready
         }
     }
 
