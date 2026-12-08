@@ -162,6 +162,9 @@ class MangaTranslator {
         val order = (if (tier == Tier.LIGHT) LIGHT_ORDER else STRONG_ORDER).mapNotNull { id -> CANDIDATES.firstOrNull { it.id == id } }
         var tried = false
         var attempts = 0
+        var netError = false
+        var emittedAny = false
+        val tracked: suspend (Bubble) -> Unit = { b -> emittedAny = true; onBubble(b) }
         var empty: EmptyResult? = null
         // 제미나이는 키 하나의 모든 모델을 먼저 쓰고, 한도가 차면 다음 키로 넘어갑니다. 다른 서비스는 제미나이 키가 모두 막힌 뒤에 씁니다.
         val geminiOrder = order.filter { it.provider == "gemini" }
@@ -183,16 +186,16 @@ class MangaTranslator {
             try {
                 if (c.provider == "gemini") {
                     try {
-                        geminiRequest(c, key, bitmap, crop, onBubble, c.id !in plain)
+                        geminiRequest(c, key, bitmap, crop, tracked, c.id !in plain)
                     } catch (e: ApiException) {
                         // 생각 수준 설정을 모르는 모델이면 설정 없이 다시 보냅니다.
                         if (e.code == 400 && c.id !in plain && e.message.orEmpty().contains("thinking", true)) {
                             plain.add(c.id)
-                            geminiRequest(c, key, bitmap, crop, onBubble, false)
+                            geminiRequest(c, key, bitmap, crop, tracked, false)
                         } else throw e
                     }
                 } else {
-                    hybridRequest(c, key, bitmap, crop, items, onBubble)
+                    hybridRequest(c, key, bitmap, crop, items, tracked)
                 }
                 lastModel = "${PROVIDER_NAMES[c.provider]} ${c.model.substringAfterLast('/')}"
                 return
@@ -201,8 +204,17 @@ class MangaTranslator {
             } catch (e: EmptyResult) {
                 blockedUntil[s.id] = SystemClock.elapsedRealtime() + 60_000L
                 empty = e
+            } catch (e: java.io.IOException) {
+                // 응답이 늦거나 인터넷이 끊긴 경우: 이미 일부를 보여줬다면 거기까지로 하고, 아니면 다음 모델·키로 넘어갑니다.
+                if (emittedAny) {
+                    lastModel = "${PROVIDER_NAMES[c.provider]} ${c.model.substringAfterLast('/')}"
+                    return
+                }
+                blockedUntil[s.id] = SystemClock.elapsedRealtime() + 20_000L
+                netError = true
             }
         }
+        if (netError) throw ApiException(599, "인터넷 연결이 불안정해요")
         if (!hasUsable()) throw ApiException(401, "사용할 수 있는 API 키가 없어요")
         if (!tried && empty == null) throw ApiException(429, "지금 시도할 수 있는 모델이 없어요")
         if (empty != null && nextAvailable() <= SystemClock.elapsedRealtime()) throw empty

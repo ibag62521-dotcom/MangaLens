@@ -407,8 +407,8 @@ class OverlayService : Service() {
                             label = engine.lastModel
                         } catch (e: ApiException) {
                             val fallback = if (parallel) ocrJob.await() else items
-                            if ((e.code == 429 || e.code == 401) && local != null && !fallback.isNullOrEmpty()) {
-                                toast("무료 한도를 다 써서 오프라인 번역으로 바꿉니다")
+                            if ((e.code == 429 || e.code == 401 || e.code == 599) && local != null && !fallback.isNullOrEmpty()) {
+                                toast(if (e.code == 599) "인터넷이 불안정해서 오프라인 번역으로 바꿉니다" else "무료 한도를 다 써서 오프라인 번역으로 바꿉니다")
                                 clearOverlay()
                                 collected.clear()
                                 count = 0
@@ -472,11 +472,18 @@ class OverlayService : Service() {
                             toast(e.message ?: "설정을 확인해 주세요")
                             setPaused(true)
                         }
+                        599 -> {
+                            toast("인터넷 연결이 불안정해요. 잠시 뒤 다시 시도할게요")
+                            nextRequest = SystemClock.elapsedRealtime() + 4000
+                        }
                         else -> {
                             toast("번역 서버 오류 ${e.code}: ${e.message}")
                             nextRequest = SystemClock.elapsedRealtime() + 15000
                         }
                     }
+                } catch (e: java.io.IOException) {
+                    toast("인터넷 연결이 불안정해요. 잠시 뒤 다시 시도할게요")
+                    nextRequest = SystemClock.elapsedRealtime() + 4000
                 } catch (e: Exception) {
                     toast("번역 실패: ${e.javaClass.simpleName} ${e.message}")
                     nextRequest = SystemClock.elapsedRealtime() + 15000
