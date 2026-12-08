@@ -528,7 +528,7 @@ class OverlayService : Service() {
             // 상태가 바뀔 때 톡 튀어 오르는 반응
             v.scaleX = 0.9f
             v.scaleY = 0.9f
-            v.animate().scaleX(1f).scaleY(1f).setDuration(260).setInterpolator(android.view.animation.OvershootInterpolator(1.8f)).start()
+            v.animate().scaleX(1f).scaleY(1f).setDuration(260).setInterpolator(android.view.animation.OvershootInterpolator(1.2f)).start()
         }
         if (value) {
             clearOverlay()
@@ -556,7 +556,7 @@ class OverlayService : Service() {
             textSize = 20f
             gravity = Gravity.CENTER
             setTextColor(Color.parseColor("#007AFF"))
-            background = glass(false, 28, opaque = true)
+            background = floatingBackground()
             elevation = dp(8).toFloat()
         }
         val lp = params(dp(56), dp(56)).apply { x = dp(12); y = dp(200) }
@@ -583,9 +583,9 @@ class OverlayService : Service() {
                         wm.updateViewLayout(view, lp)
                     }
                 }
-                MotionEvent.ACTION_CANCEL -> view.animate().scaleX(1f).scaleY(1f).setDuration(300).setInterpolator(android.view.animation.OvershootInterpolator(2.6f)).start()
+                MotionEvent.ACTION_CANCEL -> view.animate().scaleX(1f).scaleY(1f).setDuration(300).setInterpolator(android.view.animation.OvershootInterpolator(1.2f)).start()
                 MotionEvent.ACTION_UP -> if (!moved) {
-                    view.animate().scaleX(1f).scaleY(1f).setDuration(380).setInterpolator(android.view.animation.OvershootInterpolator(2.6f)).start()
+                    view.animate().scaleX(1f).scaleY(1f).setDuration(380).setInterpolator(android.view.animation.OvershootInterpolator(1.2f)).start()
                     if (SystemClock.elapsedRealtime() - downAt > 600) {
                         // 길게 누르면 이 장면을 강제로 번역합니다. (글자를 못 찾은 장면용)
                         force = true
@@ -596,7 +596,7 @@ class OverlayService : Service() {
                 }
             }
             if (e.action == MotionEvent.ACTION_UP && moved) {
-                view.animate().scaleX(1f).scaleY(1f).setDuration(300).setInterpolator(android.view.animation.OvershootInterpolator(2.6f)).start()
+                view.animate().scaleX(1f).scaleY(1f).setDuration(300).setInterpolator(android.view.animation.OvershootInterpolator(1.2f)).start()
             }
             true
         }
@@ -692,7 +692,7 @@ class OverlayService : Service() {
         val view = chip ?: TextView(this).apply {
             textSize = 12f
             setTextColor(Color.WHITE)
-            background = darkGlass(14)
+            background = chipBackground()
             setPadding(dp(14), dp(8), dp(14), dp(8))
             maxLines = 4
             val lp = WindowManager.LayoutParams(

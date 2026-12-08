@@ -23,7 +23,6 @@ import android.text.Editable
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import android.view.animation.OvershootInterpolator
 
 class MainActivity : Activity() {
     private lateinit var p: Palette
@@ -44,7 +43,6 @@ class MainActivity : Activity() {
     override fun onPause() {
         super.onPause()
         ui.removeCallbacks(poller)
-        aurora?.pause()
         pushConfig()
     }
 
@@ -115,21 +113,142 @@ class MainActivity : Activity() {
         }
     }
 
+
+    // ---------- 클래식 iOS(설정 앱) 스타일 구성 요소 ----------
+    private fun label(s: String, size: Float, color: Int, bold: Boolean = false) = TextView(this).apply {
+        text = s
+        textSize = size
+        setTextColor(color)
+        if (bold) typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+    }
+
+    private fun LinearLayout.addSpaced(v: View, top: Int) {
+        addView(v, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(top) })
+    }
+
+    // 행 사이의 머리카락 두께 구분선 (왼쪽 16dp 들여쓰기)
+    private fun hairline(): android.graphics.drawable.Drawable {
+        val line = android.graphics.drawable.GradientDrawable().apply {
+            setColor(p.line)
+            setSize(1, maxOf(1, (resources.displayMetrics.density / 2f).toInt()))
+        }
+        return android.graphics.drawable.InsetDrawable(line, dp(16), 0, 0, 0)
+    }
+
+    /** 둥근 흰(어두운 모드에선 짙은 회색) 그룹 상자. 행들 사이에 구분선이 들어갑니다. */
+    private fun group(vararg rows: View) = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = rounded(p.card, 12)
+        clipToOutline = true
+        showDividers = LinearLayout.SHOW_DIVIDER_MIDDLE
+        dividerDrawable = hairline()
+        rows.forEach { addView(it, LinearLayout.LayoutParams(-1, -2)) }
+    }
+
+    private fun caption(s: String) = label(s, 13f, p.sub).apply {
+        setPadding(dp(16), 0, dp(16), 0)
+        setLineSpacing(0f, 1.1f)
+    }
+
+    private fun sectionHeader(s: String) = label(s, 13f, p.sub, true).apply { setPadding(dp(16), 0, dp(16), 0) }
+
+    /** 머리글 + 본문 + 바닥글 한 묶음 */
+    private fun section(header: String?, body: View, footer: View? = null) = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        if (header != null) addSpaced(sectionHeader(header), 0)
+        addSpaced(body, if (header != null) 7 else 0)
+        if (footer != null) addSpaced(footer, 8)
+    }
+
+    /** 일반 행: 글자 하나 */
+    private fun textRow(v: View) = LinearLayout(this).apply {
+        setPadding(dp(16), dp(13), dp(16), dp(13))
+        addView(v, LinearLayout.LayoutParams(-1, -2))
+    }
+
+    /** 탭하는 행 (iOS의 파란/빨간 글자 셀) */
+    private fun actionRow(text: String, color: Int, bold: Boolean = false, center: Boolean = false, onClick: () -> Unit) =
+        label(text, 17f, color, bold).apply {
+            if (center) gravity = Gravity.CENTER
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            background = rowHighlight(p.card, p.press)
+            isClickable = true
+            setOnClickListener { onClick() }
+        }
+
+    private fun fieldRow(title: String?, initial: String, hint: String, lines: Int = 1, onChange: (String) -> Unit): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = if (lines > 1) Gravity.TOP else Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(4), dp(16), dp(4))
+        }
+        if (title != null) row.addView(label(title, 17f, p.text), LinearLayout.LayoutParams(dp(96), -2))
+        row.addView(EditText(this).apply {
+            setText(initial)
+            this.hint = hint
+            textSize = 17f
+            setTextColor(p.text)
+            setHintTextColor(p.hint)
+            setBackgroundColor(android.graphics.Color.TRANSPARENT)
+            setPadding(0, dp(10), 0, dp(10))
+            if (lines > 1) { minLines = lines; gravity = Gravity.TOP } else { isSingleLine = true; inputType = InputType.TYPE_CLASS_TEXT }
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) = onChange(s.toString().trim())
+            })
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        return row
+    }
+
+    private enum class Kind { PRIMARY, TINT_RED }
+
+    /** 가득 찬 둥근 버튼 (iOS 'filled' 버튼) */
+    private fun button(s: String, kind: Kind, onClick: () -> Unit) =
+        label(s, 17f, if (kind == Kind.PRIMARY) android.graphics.Color.WHITE else p.red, true).apply {
+            gravity = Gravity.CENTER
+            background = rounded(if (kind == Kind.PRIMARY) p.blue else p.redSoft, 14)
+            setPadding(dp(16), dp(15), dp(16), dp(15))
+            pressable()
+            setOnClickListener { onClick() }
+        }
+
+    private fun modeText(mode: String) = when (mode) {
+        "fast" -> "가벼운 모델부터 써서 빨라요."
+        "quality" -> "성능 좋은 모델부터 써서 정확해요."
+        "offline" -> "인터넷·API 키 없이 기기 안에서만 번역해요."
+        else -> "장면에 맞는 모델을 알아서 골라요. 글자 없는 장면은 건너뛰고, 본 페이지는 저장해 둬요."
+    } + if (mode == "offline") "" else "\n한도가 차면 다음 키·모델, 그다음 오프라인 모델로 자동으로 넘어가요."
+
+    private fun statusRow(): LinearLayout {
+        val running = OverlayService.running
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(13), dp(16), dp(13))
+            addView(label("상태", 17f, p.text), LinearLayout.LayoutParams(0, -2, 1f))
+            addView(View(this@MainActivity).apply { background = rounded(if (running) p.green else p.hint, 8) },
+                LinearLayout.LayoutParams(dp(9), dp(9)).apply { rightMargin = dp(8) })
+            addView(label(if (running) "번역 실행 중" else "대기 중", 17f, p.sub))
+        }
+    }
+
     private fun modelCard(): LinearLayout {
-        val card = card()
-        card.addView(label("오프라인 번역 모델", 21f, p.text, true))
-        card.addSpaced(segmentRow("omodel", "e2b", listOf("e2b" to "E2B 빠름", "e4b" to "E4B 정확")), 10)
-        card.addSpaced(label("Gemma 4 · Google · Apache-2.0 라이선스\n저장 공간 ${sizeText()}. E4B는 더 정확하지만 느리고 램을 더 써요(8GB 이상 권장).", 14f, p.sub), 8)
-        val status = label("", 15f, p.text)
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        box.addView(sectionHeader("오프라인 번역 모델"))
+        box.addSpaced(segmentRow("omodel", "e2b", listOf("e2b" to "E2B 빠름", "e4b" to "E4B 정확")), 7)
+        val status = label("", 17f, p.text)
         modelStatus = status
-        card.addSpaced(status, 10)
+        box.addSpaced(group(textRow(status)), 12)
+        box.addSpaced(caption("Gemma 4 · Google · Apache-2.0 라이선스. 저장 공간 ${sizeText()}. E4B는 더 정확하지만 느리고 램을 더 써요(8GB 이상 권장)."), 8)
         val downloading = downloadState() != null
         val text = when {
             downloading -> "내려받기 취소"
             modelReady() -> "모델 삭제"
             else -> "모델 받기 (Wi-Fi 권장)"
         }
-        card.addSpaced(button(text, if (modelReady() || downloading) Kind.DANGER else Kind.PRIMARY) {
+        val color = if (modelReady() || downloading) p.red else p.blue
+        box.addSpaced(group(actionRow(text, color, center = true) {
             val id = prefs.getLong("dl", -1L)
             if (downloading) {
                 downloads.remove(id)
@@ -147,76 +266,9 @@ class MainActivity : Activity() {
             }
             render()
             ui.post(poller)
-        }, 12)
+        }), 12)
         refreshModel()
-        return card
-    }
-
-    private fun label(s: String, size: Float, color: Int, bold: Boolean = false) = TextView(this).apply {
-        text = s
-        textSize = size
-        setTextColor(color)
-        if (bold) typeface = Typeface.DEFAULT_BOLD
-    }
-
-    private fun LinearLayout.addSpaced(v: View, top: Int) {
-        addView(v, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(top) })
-    }
-
-    private enum class Kind { PRIMARY, GLASS, DANGER }
-
-    private fun button(s: String, kind: Kind, onClick: () -> Unit) =
-        label(s, 17f, when (kind) { Kind.PRIMARY -> android.graphics.Color.WHITE; Kind.GLASS -> p.blue; Kind.DANGER -> p.red }, true).apply {
-            gravity = Gravity.CENTER
-            background = if (kind == Kind.PRIMARY) accent(18) else glass(isNight(), 18, true)
-            setPadding(dp(16), dp(16), dp(16), dp(16))
-            pressable()
-            setOnClickListener { onClick() }
-        }
-
-    private fun card() = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        background = glass(isNight(), 26)
-        setPadding(dp(18), dp(18), dp(18), dp(18))
-    }
-
-    private var aurora: AuroraView? = null
-    private var animateIn = true
-
-    private fun modeText(mode: String) = when (mode) {
-        "fast" -> "가벼운 모델부터 써서 빨라요."
-        "quality" -> "성능 좋은 모델부터 써서 정확해요."
-        "offline" -> "인터넷·API 키 없이 기기 안에서만 번역해요."
-        else -> "장면에 맞는 모델을 알아서 골라요. 글자 없는 장면은 건너뛰고, 본 페이지는 저장해 둬요."
-    } + if (mode == "offline") "" else "\n한도가 차면 다음 키·모델, 그다음 오프라인 모델로 자동으로 넘어가요."
-
-    private fun statusPill(): LinearLayout {
-        val running = OverlayService.running
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = glass(isNight(), 20, true)
-            setPadding(dp(14), dp(8), dp(16), dp(8))
-            val dot = View(this@MainActivity).apply { background = rounded(if (running) p.green else p.sub, 8) }
-            addView(dot, LinearLayout.LayoutParams(dp(9), dp(9)).apply { rightMargin = dp(8) })
-            addView(label(if (running) "번역 실행 중" else "대기 중", 14f, p.text, true))
-        }
-    }
-
-    private fun softInput(initial: String, hint: String, lines: Int, onChange: (String) -> Unit) = EditText(this).apply {
-        setText(initial)
-        this.hint = hint
-        if (lines > 1) { minLines = lines; gravity = Gravity.TOP }
-        textSize = 15f
-        setTextColor(p.text)
-        setHintTextColor(p.sub)
-        background = glass(isNight(), 16, true)
-        setPadding(dp(14), dp(12), dp(14), dp(12))
-        addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
-            override fun afterTextChanged(s: Editable?) = onChange(s.toString().trim())
-        })
+        return box
     }
 
     private fun render() {
@@ -224,165 +276,137 @@ class MainActivity : Activity() {
         val night = isNight()
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(64), dp(18), dp(40))
+            setPadding(dp(16), dp(8), dp(16), dp(40))
         }
-        val sections = mutableListOf<View>()
-        fun add(v: View, top: Int, wrap: Boolean = false) {
-            col.addView(v, LinearLayout.LayoutParams(if (wrap) -2 else -1, -2).apply { topMargin = dp(top) })
-            sections.add(v)
-        }
+        fun add(v: View, top: Int) = col.addView(v, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(top) })
 
-        add(label("망가렌즈", 40f, p.text, true).apply {
-            gradientText(android.graphics.Color.parseColor("#0A6CFF"), android.graphics.Color.parseColor("#5E5CE6"))
-        }, 0)
-        add(label("화면 속 만화를 한국어로", 17f, p.sub), 2)
-        add(statusPill(), 14, wrap = true)
+        // 큰 제목 (Large Title)
+        add(label("망가렌즈", 34f, p.text, true).apply { setPadding(dp(4), dp(8), 0, 0) }, 0)
+        add(label("화면 속 만화를 한국어로", 17f, p.sub).apply { setPadding(dp(4), 0, 0, 0) }, 2)
+        add(section(null, group(statusRow())), 20)
 
         // 번역 설정
-        val settings = card()
-        settings.addView(label("번역 설정", 21f, p.text, true))
-        settings.addSpaced(label("원본 언어", 14f, p.sub), 14)
-        settings.addSpaced(segmentRow("lang", "ja", listOf("ja" to "일본어", "en" to "영어")), 8)
-        settings.addSpaced(label("번역 모드", 14f, p.sub), 16)
-        val modeDesc = label(modeText(prefs.getString("mode", "auto") ?: "auto"), 14f, p.sub)
-        settings.addSpaced(segmentRow("mode", "auto", listOf("auto" to "자동", "fast" to "빠름", "quality" to "정확", "offline" to "오프라인")) {
-            modeDesc.animate().alpha(0f).setDuration(120).withEndAction {
+        add(section("원본 언어", segmentRow("lang", "ja", listOf("ja" to "일본어", "en" to "영어"))), 28)
+        val modeDesc = caption(modeText(prefs.getString("mode", "auto") ?: "auto"))
+        add(section("번역 모드", segmentRow("mode", "auto", listOf("auto" to "자동", "fast" to "빠름", "quality" to "정확", "offline" to "오프라인")) {
+            modeDesc.animate().alpha(0f).setDuration(100).withEndAction {
                 modeDesc.text = modeText(it)
-                modeDesc.animate().alpha(1f).setDuration(220).start()
+                modeDesc.animate().alpha(1f).setDuration(180).start()
             }.start()
-        }, 8)
-        settings.addSpaced(modeDesc, 10)
-        add(settings, 22)
+        }, modeDesc), 24)
 
         // 이름 사전
-        val names = card()
-        names.addView(label("이름 사전", 21f, p.text, true))
-        names.addSpaced(label("인물 이름과 용어를 적어 두면 어느 페이지에서나 같은 한글 이름으로 번역해요. (선택)", 14f, p.sub), 4)
-        names.addSpaced(softInput(prefs.getString("glossary", "").orEmpty(), "한 줄에 하나씩\n昴=스바루\n凛太郎=린타로", 3) {
-            prefs.edit().putString("glossary", it).apply()
-        }, 12)
-        add(names, 14)
+        add(section("이름 사전 (선택)",
+            group(fieldRow(null, prefs.getString("glossary", "").orEmpty(), "한 줄에 하나씩\n昴=스바루\n凛太郎=린타로", 3) {
+                prefs.edit().putString("glossary", it).apply()
+            }),
+            caption("인물 이름과 용어를 적어 두면 어느 페이지에서나 같은 한글 이름으로 번역해요.")), 24)
 
-        add(modelCard(), 14)
+        add(modelCard(), 24)
 
         // API 키
-        val keys = card()
-        keys.addView(label("무료 API 키", 21f, p.text, true))
-        keys.addSpaced(label("하나 이상 넣어요. 많을수록 한도가 늘어요. 키는 이 폰에만 저장돼요.", 14f, p.sub), 4)
-        keys.addSpaced(label("Gemini (권장)", 15f, p.text, true), 16)
-        keys.addSpaced(label("위에서부터 차례로 써요. 한도가 차면 다음 키로 넘어가요. 서로 다른 구글 프로젝트에서 만든 키여야 한도가 따로 계산돼요.", 14f, p.sub), 2)
-        keys.addSpaced(geminiKeyBox(), 10)
-        keys.addSpaced(label("키 발급받기 (aistudio.google.com/apikey)", 14f, p.blue).apply {
-            pressable(0.97f)
-            setOnClickListener { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://aistudio.google.com/apikey"))) }
-        }, 10)
+        add(section("Gemini 무료 API 키 (권장)", geminiKeyBox(),
+            caption("위에서부터 차례로 써요. 한도가 차면 다음 키로 넘어가요. 서로 다른 구글 프로젝트에서 만든 키여야 한도가 따로 계산돼요. 키는 이 폰에만 저장돼요.")), 24)
+        add(section(null, group(actionRow("Gemini 키 발급받기  ›", p.blue) {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://aistudio.google.com/apikey")))
+        })), 12)
+
         val others = listOf(
             Triple("key_groq", "Groq", "console.groq.com/keys"),
             Triple("key_mistral", "Mistral", "console.mistral.ai/api-keys"),
-            Triple("key_github", "GitHub Models (토큰)", "github.com/settings/personal-access-tokens"),
+            Triple("key_github", "GitHub", "github.com/settings/personal-access-tokens"),
             Triple("key_openrouter", "OpenRouter", "openrouter.ai/keys")
         )
         val hasOther = others.any { !prefs.getString(it.first, "").isNullOrBlank() }
-        val otherBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = if (hasOther) View.VISIBLE else View.GONE
-        }
-        others.forEach { (pref, name, link) ->
-            otherBox.addSpaced(label(name, 15f, p.text, true), 16)
-            otherBox.addSpaced(softInput(prefs.getString(pref, "").orEmpty(), "키를 붙여 넣으세요", 1) {
-                prefs.edit().putString(pref, it).apply()
-            }.apply { isSingleLine = true }, 8)
-            otherBox.addSpaced(label("키 발급받기 ($link)", 14f, p.blue).apply {
-                pressable(0.97f)
-                setOnClickListener { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://$link"))) }
-            }, 8)
-        }
-        val toggle = label(if (hasOther) "다른 서비스 키 접기  ⌃" else "다른 서비스 키 추가 (선택)  ⌄", 15f, p.blue, true)
-        toggle.pressable(0.97f)
+        val otherBox = section("다른 서비스 키 (선택)",
+            group(*others.map { (pref, name, _) ->
+                fieldRow(name, prefs.getString(pref, "").orEmpty(), "키를 붙여 넣으세요") { prefs.edit().putString(pref, it).apply() }
+            }.toTypedArray()),
+            caption("발급: " + others.joinToString("\n") { "${it.second}  ${it.third}" } + "\n(GitHub는 Models 권한이 있는 토큰)")
+        ).apply { visibility = if (hasOther) View.VISIBLE else View.GONE }
+        val toggleText = { open: Boolean -> if (open) "다른 서비스 키 접기" else "다른 서비스 키 추가" }
+        val toggle = actionRow(toggleText(hasOther), p.blue) {}
         toggle.setOnClickListener {
-            if (otherBox.visibility == View.GONE) {
+            val open = otherBox.visibility == View.GONE
+            if (open) {
                 otherBox.alpha = 0f
                 otherBox.visibility = View.VISIBLE
-                otherBox.animate().alpha(1f).setDuration(300).start()
-                toggle.text = "다른 서비스 키 접기  ⌃"
+                otherBox.animate().alpha(1f).setDuration(220).start()
             } else {
-                otherBox.animate().alpha(0f).setDuration(180).withEndAction { otherBox.visibility = View.GONE }.start()
-                toggle.text = "다른 서비스 키 추가 (선택)  ⌄"
+                otherBox.animate().alpha(0f).setDuration(140).withEndAction { otherBox.visibility = View.GONE }.start()
             }
+            toggle.text = toggleText(open)
         }
-        keys.addSpaced(toggle, 18)
-        keys.addView(otherBox)
-        add(keys, 14)
+        add(section(null, group(toggle)), 12)
+        add(otherBox, 12)
 
-        val guide = card()
-        guide.addView(label("사용 방법", 21f, p.text, true))
-        guide.addSpaced(label("1. 번역 시작을 누르고 권한을 허용해요\n2. '전체 화면' 공유를 선택해요\n3. 만화를 열면 자동으로 번역해요\n4. 떠 있는 버튼을 누르면 일시정지·재개, 길게 누르면 이 장면을 강제로 번역해요\n5. 일시정지하면 원문이 보여요", 16f, p.sub), 10)
-        add(guide, 14)
+        add(section("사용 방법", group(textRow(label(
+            "1. 번역 시작을 누르고 권한을 허용해요\n2. '전체 화면' 공유를 선택해요\n3. 만화를 열면 자동으로 번역해요\n4. 떠 있는 버튼을 누르면 일시정지·재개, 길게 누르면 이 장면을 강제로 번역해요\n5. 일시정지하면 원문이 보여요",
+            16f, p.text).apply { setLineSpacing(0f, 1.2f) }))), 24)
 
-        add(button("번역 시작", Kind.PRIMARY) { start() }, 22)
-        add(button("종료", Kind.DANGER) {
+        add(button("번역 시작", Kind.PRIMARY) { start() }, 28)
+        add(button("종료", Kind.TINT_RED) {
             stopService(Intent(this, OverlayService::class.java))
             ui.postDelayed({ render() }, 300)
         }, 12)
-        add(label("온라인 모드에서는 공유 중인 화면 이미지가 사용 중인 서비스(Google·Groq·Mistral·GitHub·OpenRouter)로 전송되고, 무료 등급에서는 제품 개선에 쓰일 수 있어요. 개인정보 화면을 보기 전에는 종료해 주세요.", 13f, p.sub), 16)
+        add(caption("온라인 모드에서는 공유 중인 화면 이미지가 사용 중인 서비스(Google·Groq·Mistral·GitHub·OpenRouter)로 전송되고, 무료 등급에서는 제품 개선에 쓰일 수 있어요. 개인정보 화면을 보기 전에는 종료해 주세요."), 16)
 
         val scroll = ScrollView(this).apply {
             isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_ALWAYS
+            clipToPadding = false
             addView(col)
         }
-        val bg = aurora?.takeIf { it.night == night } ?: AuroraView(this, night).also { aurora = it }
-        (bg.parent as? android.view.ViewGroup)?.removeView(bg)
+        // 상태 표시줄·내비게이션 막대 아래로 내용이 들어가지 않도록 여백을 줍니다.
+        scroll.setOnApplyWindowInsetsListener { v, insets ->
+            val bars = insets.getInsets(android.view.WindowInsets.Type.systemBars())
+            v.setPadding(0, bars.top, 0, bars.bottom)
+            insets
+        }
         setContentView(android.widget.FrameLayout(this).apply {
-            addView(bg, android.widget.FrameLayout.LayoutParams(-1, -1))
+            setBackgroundColor(p.bg)
             addView(scroll, android.widget.FrameLayout.LayoutParams(-1, -1))
         })
-        window.statusBarColor = android.graphics.Color.TRANSPARENT
-        window.navigationBarColor = android.graphics.Color.TRANSPARENT
+        window.decorView.setBackgroundColor(p.bg)
+        window.statusBarColor = p.bg
+        window.navigationBarColor = p.bg
         window.insetsController?.setSystemBarsAppearance(
             if (night) 0 else (android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS),
             android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
         )
-        bg.resume()
-        // 처음 열 때만, 위에서부터 차례로 부드럽게 떠오릅니다.
-        if (animateIn) {
-            animateIn = false
-            sections.forEachIndexed { i, v -> v.riseIn(70L * i) }
-        }
     }
 
-    // Gemini 키: 키마다 번호가 붙은 카드 한 줄씩. 위에서부터 차례로 쓰고, 한도가 차면 다음 키로 넘어갑니다.
+    // Gemini 키: 번호가 붙은 목록 행. 위에서부터 차례로 쓰고, 한도가 차면 다음 키로 넘어갑니다.
     private fun geminiKeyBox(): LinearLayout {
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val rows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val rows = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            showDividers = LinearLayout.SHOW_DIVIDER_MIDDLE
+            dividerDrawable = hairline()
+        }
         fun fields() = (0 until rows.childCount).map { ((rows.getChildAt(it) as LinearLayout).getChildAt(1) as EditText) }
         fun save() {
             prefs.edit().putString("key", fields().map { it.text.toString().trim() }.filter { it.isNotEmpty() }.joinToString("\n")).apply()
         }
         fun renumber() {
-            for (i in 0 until rows.childCount) ((rows.getChildAt(i) as LinearLayout).getChildAt(0) as TextView).text = "${i + 1}"
+            for (i in 0 until rows.childCount) ((rows.getChildAt(i) as LinearLayout).getChildAt(0) as TextView).text = "키 ${i + 1}"
         }
         fun addRow(value: String): EditText {
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                background = glass(isNight(), 16, true)
-                setPadding(dp(12), dp(6), dp(6), dp(6))
+                setPadding(dp(16), dp(2), dp(4), dp(2))
             }
-            val badge = label("", 13f, android.graphics.Color.WHITE, true).apply {
-                gravity = Gravity.CENTER
-                background = rounded(p.blue, 13)
-            }
-            row.addView(badge, LinearLayout.LayoutParams(dp(26), dp(26)))
+            row.addView(label("", 17f, p.text), LinearLayout.LayoutParams(dp(56), -2))
             val field = EditText(this).apply {
                 setText(value)
                 hint = "키를 붙여 넣으세요"
                 isSingleLine = true
                 inputType = InputType.TYPE_CLASS_TEXT
-                textSize = 15f
+                textSize = 17f
                 setTextColor(p.text)
-                setHintTextColor(p.sub)
+                setHintTextColor(p.hint)
                 setBackgroundColor(android.graphics.Color.TRANSPARENT)
-                setPadding(dp(12), dp(10), dp(8), dp(10))
+                setPadding(0, dp(12), dp(8), dp(12))
                 addTextChangedListener(object : TextWatcher {
                     override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
                     override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
@@ -390,10 +414,12 @@ class MainActivity : Activity() {
                 })
             }
             row.addView(field, LinearLayout.LayoutParams(0, -2, 1f))
-            val remove = label("✕", 17f, p.red).apply {
+            val remove = label("삭제", 15f, p.red).apply {
                 gravity = Gravity.CENTER
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                pressable()
                 setOnClickListener {
-                    row.animate().alpha(0f).scaleX(0.92f).scaleY(0.92f).setDuration(200).withEndAction {
+                    row.animate().alpha(0f).setDuration(150).withEndAction {
                         rows.removeView(row)
                         if (rows.childCount == 0) addRow("")
                         renumber()
@@ -401,47 +427,40 @@ class MainActivity : Activity() {
                     }.start()
                 }
             }
-            row.addView(remove, LinearLayout.LayoutParams(dp(40), dp(40)))
-            rows.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = if (rows.childCount == 0) 0 else dp(8) })
+            row.addView(remove)
+            rows.addView(row, LinearLayout.LayoutParams(-1, -2))
             renumber()
             if (value.isEmpty() && rows.childCount > 1) {
                 row.alpha = 0f
-                row.scaleX = 0.92f
-                row.scaleY = 0.92f
-                row.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(380).setInterpolator(OvershootInterpolator(1.8f)).start()
+                row.animate().alpha(1f).setDuration(220).start()
             }
             return field
         }
         val saved = prefs.getString("key", "").orEmpty().split(Regex("[\\s,;]+")).filter { it.isNotBlank() }
         if (saved.isEmpty()) addRow("") else saved.forEach { addRow(it) }
-        box.addView(rows)
-        box.addSpaced(label("＋ 키 추가", 15f, p.blue, true).apply {
-            gravity = Gravity.CENTER
-            background = glass(isNight(), 16, true)
-            setPadding(0, dp(12), 0, dp(12))
-            pressable()
-            setOnClickListener { addRow("").requestFocus() }
-        }, 8)
-        return box
+        return group(rows, actionRow("＋  키 추가", p.blue) { addRow("").requestFocus() })
     }
 
-    // 유리 트랙 위를 탄성 있게 미끄러지는 선택 표시가 있는 세그먼트
+    // iOS 세그먼트 컨트롤: 회색 트랙 위를 흰 선택 칩이 짧게 미끄러집니다.
     private fun segmentRow(key: String, default: String, items: List<Pair<String, String>>, onChange: ((String) -> Unit)? = null): android.widget.FrameLayout {
         val n = items.size
-        val night = isNight()
         val frame = android.widget.FrameLayout(this).apply {
-            background = glass(night, 16, true)
-            setPadding(dp(3), dp(3), dp(3), dp(3))
+            background = rounded(p.track, 10)
+            setPadding(dp(2), dp(2), dp(2), dp(2))
         }
-        val thumb = View(this).apply { background = glass(night, 13, opaque = true) }
-        frame.addView(thumb, android.widget.FrameLayout.LayoutParams(0, dp(38)))
+        val thumbFill = rounded(p.thumb, 8)
+        val thumbEdge = rounded(android.graphics.Color.argb(0x22, 0, 0, 0), 8)
+        val thumb = View(this).apply {
+            background = android.graphics.drawable.LayerDrawable(arrayOf(thumbEdge, thumbFill)).apply { setLayerInset(1, 0, 0, 0, 1) }
+        }
+        frame.addView(thumb, android.widget.FrameLayout.LayoutParams(0, dp(34)))
         val row = LinearLayout(this)
-        frame.addView(row, android.widget.FrameLayout.LayoutParams(-1, dp(38)))
+        frame.addView(row, android.widget.FrameLayout.LayoutParams(-1, dp(34)))
         var index = items.indexOfFirst { it.first == prefs.getString(key, default) }.coerceAtLeast(0)
         val views = mutableListOf<TextView>()
         fun style() = views.forEachIndexed { i, v ->
-            v.setTextColor(if (i == index) p.text else p.sub)
-            v.typeface = if (i == index) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            v.setTextColor(p.text)
+            v.typeface = if (i == index) Typeface.create("sans-serif-medium", Typeface.BOLD) else Typeface.DEFAULT
         }
         fun place(animate: Boolean) {
             val w = (frame.width - frame.paddingLeft - frame.paddingRight) / n
@@ -449,11 +468,11 @@ class MainActivity : Activity() {
             val lp = thumb.layoutParams as android.widget.FrameLayout.LayoutParams
             if (lp.width != w) { lp.width = w; thumb.layoutParams = lp }
             val x = (w * index).toFloat()
-            if (animate) thumb.animate().translationX(x).setDuration(300).setInterpolator(OvershootInterpolator(0.8f)).start()
+            if (animate) thumb.animate().translationX(x).setDuration(200).setInterpolator(android.view.animation.DecelerateInterpolator()).start()
             else thumb.translationX = x
         }
         items.forEachIndexed { i, (code, name) ->
-            val item = label(name, 16f, p.sub).apply {
+            val item = label(name, 15f, p.text).apply {
                 gravity = Gravity.CENTER
                 setOnClickListener {
                     if (index == i) return@setOnClickListener
@@ -464,7 +483,7 @@ class MainActivity : Activity() {
                     pushConfig()
                     onChange?.invoke(code)
                     // 오프라인 모델 크기·상태가 바뀌는 항목은 선택 표시가 미끄러진 뒤 화면을 갱신합니다.
-                    if (key == "omodel") frame.postDelayed({ render() }, 360)
+                    if (key == "omodel") frame.postDelayed({ render() }, 240)
                 }
             }
             views.add(item)
