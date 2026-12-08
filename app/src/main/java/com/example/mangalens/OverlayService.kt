@@ -379,7 +379,7 @@ class OverlayService : Service() {
                         // 모델이 알려 준 위치는 약간 어긋날 수 있어서, 기기가 찾은 글자 영역까지 넓혀 원문이 삐져나오지 않게 합니다.
                         val bubble = snap(raw, liveItems)
                         // 화면의 상당 부분을 덮는 비정상적으로 큰 상자는 그리지 않습니다.
-                        if (bubble.box.width().toLong() * bubble.box.height() <= 0.25 * shot.width * shot.height) {
+                        if (bubble.box.width().toLong() * bubble.box.height() <= 0.12 * shot.width * shot.height) {
                             count++
                             collected.add(bubble)
                             // 번역하는 사이 화면이 넘어갔다면 중단합니다.
@@ -507,7 +507,8 @@ class OverlayService : Service() {
         val modelArea = b.box.width().toLong() * b.box.height()
         val textArea = union.width().toLong() * union.height()
         // 글자 인식이 일부만 읽었다고 보이면(모델 상자의 30% 미만) 모델이 알려 준 상자를 그대로 씁니다.
-        if (textArea * 10 < modelArea * 3) return b
+        val pageArea = (frame?.width ?: 1080).toLong() * (frame?.height ?: 2400)
+        if (textArea * 10 < modelArea && modelArea < pageArea / 10) return b
         if (modelArea <= textArea * 1.6) union.union(b.box)
         val glyphs = inside.map { it.glyph }.sorted()
         return Bubble(union, b.text, glyphs[glyphs.size / 2], inside.count { it.vertical } * 2 > inside.size, inside[0].background)

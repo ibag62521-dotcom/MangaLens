@@ -463,7 +463,8 @@ class MangaTranslator {
                 if (model != null && viaIds.size == 1) {
                     val a = viaIds[0].box.width().toLong() * viaIds[0].box.height()
                     val m = model.box.width().toLong() * model.box.height()
-                    if (a * 2 < m) return listOf(model)
+                    // 모델 상자가 화면의 10%를 넘게 크면 컷 전체를 덮는 경우가 많아서, 글자 인식 영역을 그대로 씁니다.
+                    if (a * 8 < m && m < 0.10 * crop.width() * crop.height()) return listOf(model)
                 }
                 return viaIds
             }
@@ -522,7 +523,7 @@ class MangaTranslator {
         // 일본어에서 모델이 세로쓰기 표시를 빠뜨려도, 폭보다 훨씬 길쭉한 영역은 세로쓰기로 봅니다.
         val vertical = lang == "ja" && (item.optInt("v", 0) == 1 || box.height() > box.width() * 1.4f)
         val lines = item.optInt("n", 1).coerceIn(1, 12)
-        val glyph = ((if (vertical) box.width() else box.height()) / lines).coerceIn(10, bitmap.height / 10)
+        val glyph = ((if (vertical) box.width() else box.height()) / lines).coerceIn(10, bitmap.width / 14)
         return Bubble(box, ko, glyph, vertical, backgroundOf(bitmap, box))
     }
 

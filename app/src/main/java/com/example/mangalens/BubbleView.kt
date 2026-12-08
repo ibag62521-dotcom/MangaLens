@@ -38,7 +38,7 @@ class BubbleView(context: Context, private val bubble: Bubble) : View(context) {
         // 한글은 가나보다 꽉 차 보이므로 원문보다 약간 작게, 그리고 만화 글자 크기의 상식적인 한계(화면 폭의 5%)를 넘지 않게 합니다.
         // 장식처럼 크게 쓴 글자(말풍선 없는 대사 등)는 더 크게 허용합니다.
         val screenW = context.resources.displayMetrics.widthPixels
-        val ceiling = screenW * (if (bubble.glyph >= screenW * 0.06f) 0.09f else 0.05f)
+        val ceiling = screenW * (if (bubble.glyph >= screenW * 0.07f) 0.07f else 0.05f)
         val maxSize = maxOf(minOf(bubble.glyph * 0.9f, ceiling), minSize)
         // 원문 글자 영역에 살짝 여유를 둬서 원문이 삐져나오지 않게 합니다.
         val w0 = bubble.box.width() + context.dp(4)
