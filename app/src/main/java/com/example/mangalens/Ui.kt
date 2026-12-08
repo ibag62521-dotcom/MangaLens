@@ -44,15 +44,16 @@ fun Context.glass(night: Boolean, radius: Int, soft: Boolean = false, opaque: Bo
         GradientDrawable.Orientation.TL_BR,
         intArrayOf(white(if (night) 0x90 else 0xF5), white(if (night) 0x12 else 0x38), white(if (night) 0x48 else 0xB0))
     ).apply { cornerRadius = r }
+    // 글자가 또렷하게 읽히도록 면을 충분히 불투명하게 둡니다. (뒤의 오로라 색은 은은하게만 비칩니다)
     val top = when {
-        opaque -> if (night) 0xE02C2C2E.toInt() else 0xF2FFFFFF.toInt()
-        night -> white(if (soft) 0x2C else 0x3A)
-        else -> white(if (soft) 0x74 else 0xA0)
+        opaque -> if (night) 0xF02C2C2E.toInt() else 0xFAFFFFFF.toInt()
+        night -> if (soft) Color.argb(0xB8, 0x3A, 0x3A, 0x3C) else Color.argb(0xD8, 0x26, 0x26, 0x2A)
+        else -> if (soft) Color.argb(0xCC, 0xFF, 0xFF, 0xFF) else Color.argb(0xEE, 0xFF, 0xFF, 0xFF)
     }
     val bottom = when {
-        opaque -> if (night) 0xE01C1C1E.toInt() else 0xD9F2F4FA.toInt()
-        night -> white(if (soft) 0x14 else 0x1E)
-        else -> white(if (soft) 0x4C else 0x6A)
+        opaque -> if (night) 0xF01C1C1E.toInt() else 0xEEF2F4FA.toInt()
+        night -> if (soft) Color.argb(0xA8, 0x2C, 0x2C, 0x2E) else Color.argb(0xCC, 0x1C, 0x1C, 0x20)
+        else -> if (soft) Color.argb(0xB8, 0xF4, 0xF6, 0xFC) else Color.argb(0xDC, 0xF6, 0xF8, 0xFD)
     }
     val fill = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(top, bottom))
         .apply { cornerRadius = max(r - dp(1), 0f) }
@@ -94,13 +95,13 @@ fun TextView.gradientText(vararg colors: Int) {
 }
 
 /** 눌렀을 때 살짝 들어가고, 떼면 탄성 있게 돌아오는 반응 */
-fun View.pressable(scale: Float = 0.95f) {
+fun View.pressable(scale: Float = 0.97f) {
     setOnTouchListener { v, e ->
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN ->
                 v.animate().scaleX(scale).scaleY(scale).setDuration(110).setInterpolator(DecelerateInterpolator()).start()
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
-                v.animate().scaleX(1f).scaleY(1f).setDuration(380).setInterpolator(OvershootInterpolator(2.6f)).start()
+                v.animate().scaleX(1f).scaleY(1f).setDuration(260).setInterpolator(OvershootInterpolator(1.6f)).start()
         }
         false
     }
@@ -109,9 +110,9 @@ fun View.pressable(scale: Float = 0.95f) {
 /** 아래에서 부드럽게 떠오르며 나타납니다. */
 fun View.riseIn(delay: Long) {
     alpha = 0f
-    translationY = context.dp(28).toFloat()
-    animate().alpha(1f).translationY(0f).setStartDelay(delay).setDuration(620)
-        .setInterpolator(DecelerateInterpolator(2.4f)).start()
+    translationY = context.dp(14).toFloat()
+    animate().alpha(1f).translationY(0f).setStartDelay(delay).setDuration(380)
+        .setInterpolator(DecelerateInterpolator(2f)).start()
 }
 
 /** 천천히 흐르는 오로라 배경. 그 위의 유리 카드가 색을 머금어 보이게 합니다. */
@@ -127,7 +128,7 @@ class AuroraView(context: Context, val night: Boolean) : View(context) {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private var t = 0f
     private val animator = ValueAnimator.ofFloat(0f, (2 * PI).toFloat()).apply {
-        duration = 32000
+        duration = 48000
         repeatCount = ValueAnimator.INFINITE
         interpolator = LinearInterpolator()
         addUpdateListener {
@@ -154,7 +155,7 @@ class AuroraView(context: Context, val night: Boolean) : View(context) {
         val w = width.toFloat()
         val h = height.toFloat()
         val size = max(w, h)
-        val alpha = if (night) 0x70 else 0x5A
+        val alpha = if (night) 0x50 else 0x38
         for (b in blobs) {
             val cx = (b.x + b.sx * sin(t + b.phase)) * w
             val cy = (b.y + b.sy * cos(t * 0.8f + b.phase)) * h
@@ -172,7 +173,7 @@ class Palette(night: Boolean) {
     val bg = Color.parseColor(if (night) "#000000" else "#F2F2F7")
     val card = Color.parseColor(if (night) "#1C1C1E" else "#FFFFFF")
     val text = Color.parseColor(if (night) "#FFFFFF" else "#000000")
-    val sub = Color.parseColor(if (night) "#A1A1A8" else "#6C6C70")
+    val sub = Color.parseColor(if (night) "#C7C7CC" else "#48484A")
     val track = Color.parseColor(if (night) "#2C2C2E" else "#E3E3E8")
     val thumb = Color.parseColor(if (night) "#636366" else "#FFFFFF")
     val blue = Color.parseColor(if (night) "#0A84FF" else "#007AFF")

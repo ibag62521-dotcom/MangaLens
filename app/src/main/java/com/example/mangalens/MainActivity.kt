@@ -117,9 +117,9 @@ class MainActivity : Activity() {
 
     private fun modelCard(): LinearLayout {
         val card = card()
-        card.addView(label("오프라인 번역 모델", 19f, p.text, true))
+        card.addView(label("오프라인 번역 모델", 21f, p.text, true))
         card.addSpaced(segmentRow("omodel", "e2b", listOf("e2b" to "E2B 빠름", "e4b" to "E4B 정확")), 10)
-        card.addSpaced(label("Gemma 4 · Google · Apache-2.0 라이선스\n저장 공간 ${sizeText()}. E4B는 더 정확하지만 느리고 램을 더 써요(8GB 이상 권장).", 13f, p.sub), 8)
+        card.addSpaced(label("Gemma 4 · Google · Apache-2.0 라이선스\n저장 공간 ${sizeText()}. E4B는 더 정확하지만 느리고 램을 더 써요(8GB 이상 권장).", 14f, p.sub), 8)
         val status = label("", 15f, p.text)
         modelStatus = status
         card.addSpaced(status, 10)
@@ -200,13 +200,6 @@ class MainActivity : Activity() {
             val dot = View(this@MainActivity).apply { background = rounded(if (running) p.green else p.sub, 8) }
             addView(dot, LinearLayout.LayoutParams(dp(9), dp(9)).apply { rightMargin = dp(8) })
             addView(label(if (running) "번역 실행 중" else "대기 중", 14f, p.text, true))
-            if (running) dot.animate().alpha(0.35f).setDuration(900).setInterpolator(android.view.animation.AccelerateDecelerateInterpolator())
-                .withEndAction(object : Runnable {
-                    override fun run() {
-                        val to = if (dot.alpha < 0.6f) 1f else 0.35f
-                        dot.animate().alpha(to).setDuration(900).withEndAction(this).start()
-                    }
-                }).start()
         }
     }
 
@@ -240,18 +233,18 @@ class MainActivity : Activity() {
         }
 
         add(label("망가렌즈", 40f, p.text, true).apply {
-            gradientText(android.graphics.Color.parseColor("#0A84FF"), android.graphics.Color.parseColor("#BF5AF2"), android.graphics.Color.parseColor("#FF375F"))
+            gradientText(android.graphics.Color.parseColor("#0A6CFF"), android.graphics.Color.parseColor("#5E5CE6"))
         }, 0)
         add(label("화면 속 만화를 한국어로", 17f, p.sub), 2)
         add(statusPill(), 14, wrap = true)
 
         // 번역 설정
         val settings = card()
-        settings.addView(label("번역 설정", 19f, p.text, true))
-        settings.addSpaced(label("원본 언어", 13f, p.sub), 14)
+        settings.addView(label("번역 설정", 21f, p.text, true))
+        settings.addSpaced(label("원본 언어", 14f, p.sub), 14)
         settings.addSpaced(segmentRow("lang", "ja", listOf("ja" to "일본어", "en" to "영어")), 8)
-        settings.addSpaced(label("번역 모드", 13f, p.sub), 16)
-        val modeDesc = label(modeText(prefs.getString("mode", "auto") ?: "auto"), 13f, p.sub)
+        settings.addSpaced(label("번역 모드", 14f, p.sub), 16)
+        val modeDesc = label(modeText(prefs.getString("mode", "auto") ?: "auto"), 14f, p.sub)
         settings.addSpaced(segmentRow("mode", "auto", listOf("auto" to "자동", "fast" to "빠름", "quality" to "정확", "offline" to "오프라인")) {
             modeDesc.animate().alpha(0f).setDuration(120).withEndAction {
                 modeDesc.text = modeText(it)
@@ -263,8 +256,8 @@ class MainActivity : Activity() {
 
         // 이름 사전
         val names = card()
-        names.addView(label("이름 사전", 19f, p.text, true))
-        names.addSpaced(label("인물 이름과 용어를 적어 두면 어느 페이지에서나 같은 한글 이름으로 번역해요. (선택)", 13f, p.sub), 4)
+        names.addView(label("이름 사전", 21f, p.text, true))
+        names.addSpaced(label("인물 이름과 용어를 적어 두면 어느 페이지에서나 같은 한글 이름으로 번역해요. (선택)", 14f, p.sub), 4)
         names.addSpaced(softInput(prefs.getString("glossary", "").orEmpty(), "한 줄에 하나씩\n昴=스바루\n凛太郎=린타로", 3) {
             prefs.edit().putString("glossary", it).apply()
         }, 12)
@@ -274,10 +267,10 @@ class MainActivity : Activity() {
 
         // API 키
         val keys = card()
-        keys.addView(label("무료 API 키", 19f, p.text, true))
-        keys.addSpaced(label("하나 이상 넣어요. 많을수록 한도가 늘어요. 키는 이 폰에만 저장돼요.", 13f, p.sub), 4)
+        keys.addView(label("무료 API 키", 21f, p.text, true))
+        keys.addSpaced(label("하나 이상 넣어요. 많을수록 한도가 늘어요. 키는 이 폰에만 저장돼요.", 14f, p.sub), 4)
         keys.addSpaced(label("Gemini (권장)", 15f, p.text, true), 16)
-        keys.addSpaced(label("위에서부터 차례로 써요. 한도가 차면 다음 키로 넘어가요. 서로 다른 구글 프로젝트에서 만든 키여야 한도가 따로 계산돼요.", 13f, p.sub), 2)
+        keys.addSpaced(label("위에서부터 차례로 써요. 한도가 차면 다음 키로 넘어가요. 서로 다른 구글 프로젝트에서 만든 키여야 한도가 따로 계산돼요.", 14f, p.sub), 2)
         keys.addSpaced(geminiKeyBox(), 10)
         keys.addSpaced(label("키 발급받기 (aistudio.google.com/apikey)", 14f, p.blue).apply {
             pressable(0.97f)
@@ -322,8 +315,8 @@ class MainActivity : Activity() {
         add(keys, 14)
 
         val guide = card()
-        guide.addView(label("사용 방법", 19f, p.text, true))
-        guide.addSpaced(label("1. 번역 시작을 누르고 권한을 허용해요\n2. '전체 화면' 공유를 선택해요\n3. 만화를 열면 자동으로 번역해요\n4. 떠 있는 버튼을 누르면 일시정지·재개, 길게 누르면 이 장면을 강제로 번역해요\n5. 일시정지하면 원문이 보여요", 15f, p.sub), 8)
+        guide.addView(label("사용 방법", 21f, p.text, true))
+        guide.addSpaced(label("1. 번역 시작을 누르고 권한을 허용해요\n2. '전체 화면' 공유를 선택해요\n3. 만화를 열면 자동으로 번역해요\n4. 떠 있는 버튼을 누르면 일시정지·재개, 길게 누르면 이 장면을 강제로 번역해요\n5. 일시정지하면 원문이 보여요", 16f, p.sub), 10)
         add(guide, 14)
 
         add(button("번역 시작", Kind.PRIMARY) { start() }, 22)
@@ -331,7 +324,7 @@ class MainActivity : Activity() {
             stopService(Intent(this, OverlayService::class.java))
             ui.postDelayed({ render() }, 300)
         }, 12)
-        add(label("온라인 모드에서는 공유 중인 화면 이미지가 사용 중인 서비스(Google·Groq·Mistral·GitHub·OpenRouter)로 전송되고, 무료 등급에서는 제품 개선에 쓰일 수 있어요. 개인정보 화면을 보기 전에는 종료해 주세요.", 12f, p.sub), 16)
+        add(label("온라인 모드에서는 공유 중인 화면 이미지가 사용 중인 서비스(Google·Groq·Mistral·GitHub·OpenRouter)로 전송되고, 무료 등급에서는 제품 개선에 쓰일 수 있어요. 개인정보 화면을 보기 전에는 종료해 주세요.", 13f, p.sub), 16)
 
         val scroll = ScrollView(this).apply {
             isVerticalScrollBarEnabled = false
@@ -456,11 +449,11 @@ class MainActivity : Activity() {
             val lp = thumb.layoutParams as android.widget.FrameLayout.LayoutParams
             if (lp.width != w) { lp.width = w; thumb.layoutParams = lp }
             val x = (w * index).toFloat()
-            if (animate) thumb.animate().translationX(x).setDuration(420).setInterpolator(OvershootInterpolator(1.4f)).start()
+            if (animate) thumb.animate().translationX(x).setDuration(300).setInterpolator(OvershootInterpolator(0.8f)).start()
             else thumb.translationX = x
         }
         items.forEachIndexed { i, (code, name) ->
-            val item = label(name, 15f, p.sub).apply {
+            val item = label(name, 16f, p.sub).apply {
                 gravity = Gravity.CENTER
                 setOnClickListener {
                     if (index == i) return@setOnClickListener

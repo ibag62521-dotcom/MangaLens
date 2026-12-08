@@ -526,9 +526,9 @@ class OverlayService : Service() {
         button?.text = if (value) "▶" else "Ⅱ"
         button?.let { v ->
             // 상태가 바뀔 때 톡 튀어 오르는 반응
-            v.scaleX = 0.78f
-            v.scaleY = 0.78f
-            v.animate().scaleX(1f).scaleY(1f).setDuration(420).setInterpolator(android.view.animation.OvershootInterpolator(3f)).start()
+            v.scaleX = 0.9f
+            v.scaleY = 0.9f
+            v.animate().scaleX(1f).scaleY(1f).setDuration(260).setInterpolator(android.view.animation.OvershootInterpolator(1.8f)).start()
         }
         if (value) {
             clearOverlay()

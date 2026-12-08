@@ -10,7 +10,11 @@ android {
         targetSdk = 34
         versionCode = 1
         versionName = "1.0"
+        // 갤럭시는 모두 arm64라서, 쓰지 않는 CPU용 라이브러리를 빼 파일 크기를 줄입니다.
+        ndk { abiFilters += "arm64-v8a" }
     }
+    // 설치 파일 안의 네이티브 라이브러리를 압축해 내려받는 크기를 줄입니다.
+    packaging { jniLibs { useLegacyPackaging = true } }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
