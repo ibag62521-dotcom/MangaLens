@@ -524,6 +524,12 @@ class OverlayService : Service() {
     private fun setPaused(value: Boolean) {
         paused = value
         button?.text = if (value) "▶" else "Ⅱ"
+        button?.let { v ->
+            // 상태가 바뀔 때 톡 튀어 오르는 반응
+            v.scaleX = 0.78f
+            v.scaleY = 0.78f
+            v.animate().scaleX(1f).scaleY(1f).setDuration(420).setInterpolator(android.view.animation.OvershootInterpolator(3f)).start()
+        }
         if (value) {
             clearOverlay()
             loop?.cancel()
@@ -550,8 +556,8 @@ class OverlayService : Service() {
             textSize = 20f
             gravity = Gravity.CENTER
             setTextColor(Color.parseColor("#007AFF"))
-            background = rounded(Color.parseColor("#E6FFFFFF"), 28)
-            elevation = dp(6).toFloat()
+            background = glass(false, 28, opaque = true)
+            elevation = dp(8).toFloat()
         }
         val lp = params(dp(56), dp(56)).apply { x = dp(12); y = dp(200) }
         var downX = 0f
@@ -565,6 +571,7 @@ class OverlayService : Service() {
                 MotionEvent.ACTION_DOWN -> {
                     downX = e.rawX; downY = e.rawY; startX = lp.x; startY = lp.y; moved = false
                     downAt = SystemClock.elapsedRealtime()
+                    view.animate().scaleX(0.9f).scaleY(0.9f).setDuration(100).start()
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val mx = e.rawX - downX
@@ -576,7 +583,9 @@ class OverlayService : Service() {
                         wm.updateViewLayout(view, lp)
                     }
                 }
+                MotionEvent.ACTION_CANCEL -> view.animate().scaleX(1f).scaleY(1f).setDuration(300).setInterpolator(android.view.animation.OvershootInterpolator(2.6f)).start()
                 MotionEvent.ACTION_UP -> if (!moved) {
+                    view.animate().scaleX(1f).scaleY(1f).setDuration(380).setInterpolator(android.view.animation.OvershootInterpolator(2.6f)).start()
                     if (SystemClock.elapsedRealtime() - downAt > 600) {
                         // 길게 누르면 이 장면을 강제로 번역합니다. (글자를 못 찾은 장면용)
                         force = true
@@ -585,6 +594,9 @@ class OverlayService : Service() {
                         toast("이 장면을 강제로 번역해요")
                     } else setPaused(!paused)
                 }
+            }
+            if (e.action == MotionEvent.ACTION_UP && moved) {
+                view.animate().scaleX(1f).scaleY(1f).setDuration(300).setInterpolator(android.view.animation.OvershootInterpolator(2.6f)).start()
             }
             true
         }
@@ -667,7 +679,10 @@ class OverlayService : Service() {
     // 토스트는 금방 사라져서, 상태를 화면 위쪽에 잠시 띄웁니다. (터치는 통과)
     private var chip: TextView? = null
     private val hideChip = Runnable {
-        chip?.let { runCatching { wm.removeView(it) } }
+        chip?.let { v ->
+            v.animate().alpha(0f).translationY(-dp(8).toFloat()).setDuration(240)
+                .withEndAction { runCatching { wm.removeView(v) } }.start()
+        }
         chip = null
     }
 
@@ -677,8 +692,8 @@ class OverlayService : Service() {
         val view = chip ?: TextView(this).apply {
             textSize = 12f
             setTextColor(Color.WHITE)
-            background = rounded(Color.parseColor("#CC1C1C1E"), 10)
-            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = darkGlass(14)
+            setPadding(dp(14), dp(8), dp(14), dp(8))
             maxLines = 4
             val lp = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
@@ -688,6 +703,9 @@ class OverlayService : Service() {
             ).apply { gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL; y = dp(6) }
             wm.addView(this, lp)
             chip = this
+            alpha = 0f
+            translationY = -dp(10).toFloat()
+            animate().alpha(1f).translationY(0f).setDuration(260).setInterpolator(android.view.animation.DecelerateInterpolator()).start()
         }
         view.text = s
         handler.postDelayed(hideChip, 10000)
