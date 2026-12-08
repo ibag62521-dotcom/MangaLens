@@ -346,6 +346,7 @@ class OverlayService : Service() {
                         }
                     }
                   try {
+                  try {
                     val started = SystemClock.elapsedRealtime()
                     var count = 0
                     val collected = mutableListOf<Bubble>()
