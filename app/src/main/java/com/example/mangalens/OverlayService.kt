@@ -336,6 +336,16 @@ class OverlayService : Service() {
                 nextRequest = SystemClock.elapsedRealtime() + 2000
                 button?.text = "…"
                 try {
+                  coroutineScope {
+                    // 번역하는 동안 페이지가 넘어가면, 기다리지 않고 바로 이 번역을 멈추고 새 페이지로 넘어갑니다.
+                    val watcher = launch(Dispatchers.Default) {
+                        while (true) {
+                            delay(350)
+                            val latest = frame ?: continue
+                            if (staleCount < 2 && changed(now, signature(latest), shot.width, shot.height, 0.15f)) throw Stale()
+                        }
+                    }
+                  try {
                     val started = SystemClock.elapsedRealtime()
                     var count = 0
                     val collected = mutableListOf<Bubble>()
@@ -348,6 +358,7 @@ class OverlayService : Service() {
                     val parallel = !useOffline && (mode == "fast" || mode == "quality")
                     liveItems = null
                     scope.launch { engine.preEncode(shot, crop) } // 글자 인식과 동시에 이미지를 미리 압축
+                    scope.launch { engine.warmUp() } // 서버 연결도 미리 열어 둡니다
                     val ocrJob = scope.async {
                         try {
                             scanner?.scan(shot, crop).also { liveItems = it }
@@ -364,7 +375,7 @@ class OverlayService : Service() {
                         if (items != null && items.isEmpty() && !forced) {
                             done = now
                             toast("글자를 찾지 못해 건너뛰었어요 · 요청 없음\n(버튼을 길게 누르면 강제로 번역해요)")
-                            continue
+                            return@coroutineScope
                         }
                     }
                     val itemsOf: suspend () -> List<OcrItem> = { ocrJob.await().orEmpty() }
@@ -420,7 +431,7 @@ class OverlayService : Service() {
                     // 4) 모델이 빠뜨린 글자가 없는지 기기가 찾은 글자와 대조해, 빠진 곳만 다시 번역합니다.
                     if (parallel) items = ocrJob.await()
                     val ready = items
-                    if (ready != null && label != "오프라인(Gemma 4)" && collected.isNotEmpty()) {
+                    if (ready != null && label != "오프라인(Gemma 4)") {
                         // 모델이 빠뜨린 글자를 기기가 찾은 글자와 대조합니다. 겹침이 아니라 '중심이 말풍선 안에 있는지'로 판단해
                         // 위치가 조금 어긋난 것을 빠진 것으로 오해하지 않게 합니다.
                         val missing = ready.filter { item ->
@@ -430,11 +441,13 @@ class OverlayService : Service() {
                             }
                         }
                         // 너무 많이 '빠졌다'고 나오면 위치 계산이 틀린 것이니 보충하지 않습니다.
-                        if (missing.isNotEmpty() && missing.size <= maxOf(3, ready.size / 3)) {
+                        // 모델이 아무것도 못 찾은 경우(collected 없음)에는 글자 인식 결과 전체를 다시 요청합니다.
+                        val limit = if (collected.isEmpty()) Int.MAX_VALUE else maxOf(3, ready.size / 3)
+                        if (missing.isNotEmpty() && missing.size <= limit) {
                             val have = collected.map { it.text }.toSet()
                             val extra: suspend (Bubble) -> Unit = { b -> if (b.text !in have) sink(b) }
                             try {
-                                engine.translate(shot, crop, { missing }, Tier.STRONG, extra, hybridOnly = true, maxTries = 1)
+                                engine.translate(shot, crop, { missing }, Tier.STRONG, extra, hybridOnly = true, maxTries = 1, hints = missing)
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (e: Stale) {
@@ -491,6 +504,16 @@ class OverlayService : Service() {
                     // 키 오류 같은 알림은 결과 메시지와 함께 보여줍니다.
                     val notes = engine.takeNotices()
                     if (notes.isNotEmpty()) toast(notes.joinToString("\n") + "\n" + lastStatus)
+                    button?.text = if (paused) "▶" else "Ⅱ"
+                }
+                  } finally { watcher.cancel() }
+                  }
+                } catch (e: Stale) {
+                    // 번역 도중 페이지가 넘어감: 이전 말풍선을 지우고 바로 새 페이지를 시작합니다.
+                    staleCount++
+                    clearOverlay()
+                    done = null
+                    nextRequest = SystemClock.elapsedRealtime() + 300
                     button?.text = if (paused) "▶" else "Ⅱ"
                 }
             }

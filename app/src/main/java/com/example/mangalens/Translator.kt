@@ -6,6 +6,10 @@ import android.graphics.Rect
 import android.os.SystemClock
 import android.util.Base64
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -120,6 +124,7 @@ class MangaTranslator {
     private val plain = HashSet<String>() // thinkingConfig를 못 쓰는 Gemini 모델
     private val recent = ArrayDeque<String>()
     @Volatile private var tier = Tier.LIGHT
+    @Volatile private var onlyHints = false // 빠뜨린 글자만 다시 번역하는 보충 요청
     @Volatile private var hints: List<OcrItem>? = null // 기기가 먼저 읽은 글자(번호 붙여 모델에 참고로 전달)
     @Volatile private var encoded: Triple<Bitmap, Rect, String>? = null
     private val learned = LinkedHashMap<String, String>() // 앞 페이지에서 알아낸 인물 이름 (원문=한글)
@@ -158,6 +163,7 @@ class MangaTranslator {
 
     suspend fun translate(bitmap: Bitmap, crop: Rect, itemsOf: suspend () -> List<OcrItem>, tier: Tier, onBubble: suspend (Bubble) -> Unit, hybridOnly: Boolean = false, maxTries: Int = 99, hints: List<OcrItem>? = null) {
         this.hints = hints?.takeIf { it.isNotEmpty() }
+        this.onlyHints = hybridOnly
         this.tier = tier
         val order = (if (tier == Tier.LIGHT) LIGHT_ORDER else STRONG_ORDER).mapNotNull { id -> CANDIDATES.firstOrNull { it.id == id } }
         var tried = false
@@ -179,7 +185,6 @@ class MangaTranslator {
             val key = keys[c.provider]?.getOrNull(s.k).orEmpty()
             val items = if (c.provider == "gemini") emptyList() else itemsOf()
             if (c.provider != "gemini" && items.isEmpty()) continue
-            if (hybridOnly && c.provider == "gemini") continue // 빠뜨린 글자만 다시 번역할 때는 위치를 이미 알고 있습니다 // 위치를 모르면 Gemini만 가능
             if (attempts >= maxTries) break
             attempts++
             tried = true
@@ -205,6 +210,7 @@ class MangaTranslator {
                 blockedUntil[s.id] = SystemClock.elapsedRealtime() + 60_000L
                 empty = e
             } catch (e: java.io.IOException) {
+                currentCoroutineContext().ensureActive() // 페이지가 넘어가 취소된 경우는 오류가 아닙니다
                 // 응답이 늦거나 인터넷이 끊긴 경우: 이미 일부를 보여줬다면 거기까지로 하고, 아니면 다음 모델·키로 넘어갑니다.
                 if (emittedAny) {
                     lastModel = "${PROVIDER_NAMES[c.provider]} ${c.model.substringAfterLast('/')}"
@@ -336,6 +342,8 @@ class MangaTranslator {
             "\nOn-device OCR already read these text lines of the page (numbered; may contain misreads, the image is the truth; [..] is furigana):\n" +
                 list.mapIndexed { i, it -> "${i + 1}. ${it.source}${if (it.furigana.isBlank()) "" else " [${it.furigana}]"}" }.joinToString("\n") + "\n"
         }.orEmpty()
+        val only = if (onlyHints && hints != null)
+            "\nIMPORTANT: translate ONLY the bubbles that contain the numbered OCR lines above. Ignore every other bubble on the page.\n" else ""
         val names = if (fullGlossary().isBlank()) "" else
             "\nGlossary - always use EXACTLY these Korean names and terms:\n${fullGlossary()}\n"
         return """
@@ -370,7 +378,7 @@ class MangaTranslator {
             - Idioms, set phrases and wordplay: use the natural Korean equivalent instead of a literal translation.
             - Before answering, re-check every item against the image once: wrong words, missing parts, and Japanese left untranslated are errors.
             - Do not invent text. Do not output the same bubble twice.
-            $ocr$names$context
+            $ocr$only$names$context
 
             - Short interjections such as なっ, えっ, はっ, ちょっ are exclamations (뭐?!, 어…, 헉, 잠깐), never names.
             - One item per speech bubble. If a sentence continues into the next bubble, still output a separate item for each bubble
@@ -405,6 +413,8 @@ class MangaTranslator {
 
             val url = URL("https://generativelanguage.googleapis.com/v1beta/models/${c.model}:streamGenerateContent?alt=sse")
             val http = url.openConnection() as HttpURLConnection
+            // 취소되면(페이지가 넘어가면) 응답을 기다리며 막혀 있는 연결을 바로 끊습니다.
+            val killer = launch(Dispatchers.Default) { try { awaitCancellation() } finally { runCatching { http.disconnect() } } }
             try {
                 http.requestMethod = "POST"
                 http.connectTimeout = 10000
@@ -449,6 +459,7 @@ class MangaTranslator {
                         throw EmptyResult("응답을 읽지 못했어요 (${c.model}): ${body2.take(100)}")
                 }
             } finally {
+                killer.cancel()
                 http.disconnect()
             }
         }
@@ -573,6 +584,7 @@ class MangaTranslator {
             .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", content)))
 
         val http = URL(endpoint(c.provider)).openConnection() as HttpURLConnection
+        val killer = launch(Dispatchers.Default) { try { awaitCancellation() } finally { runCatching { http.disconnect() } } }
         try {
             http.requestMethod = "POST"
             http.connectTimeout = 10000
@@ -619,6 +631,7 @@ class MangaTranslator {
             if (received == 0 && !Regex("\\[\\s*]").containsMatchIn(raw))
                 throw EmptyResult("응답을 읽지 못했어요 (${c.model}): ${raw.toString().take(100)}")
         } finally {
+            killer.cancel()
             http.disconnect()
         }
     }

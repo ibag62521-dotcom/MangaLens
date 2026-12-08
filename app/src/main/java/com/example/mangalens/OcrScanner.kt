@@ -33,7 +33,8 @@ class OcrScanner(private val lang: String) {
     suspend fun scan(bitmap: Bitmap, crop: Rect): List<OcrItem> {
         val region = Bitmap.createBitmap(bitmap, crop.left, crop.top, crop.width(), crop.height())
         // 후리가나 같은 작은 글자는 키워서 읽어야 정확합니다. 화면이 작으면 1.5배로 키워 인식합니다.
-        val scale = if (region.width < 1500) 1.5f else 1f
+        // 해상도가 높은 폰에서는 글자 인식이 오래 걸리므로, 키운 뒤의 긴 변이 3300px을 넘지 않게 배율을 줄입니다.
+        val scale = minOf(1.5f, 3300f / maxOf(region.width, region.height)).let { if (it < 1.05f) 1f else it }
         val input = if (scale > 1f) Bitmap.createScaledBitmap(
             region, (region.width * scale).toInt(), (region.height * scale).toInt(), true
         ) else region
