@@ -481,6 +481,25 @@ class OverlayService : Service() {
                     // 4) 모델이 빠뜨린 글자가 없는지 기기가 찾은 글자와 대조해, 빠진 곳만 다시 번역합니다.
                     if (parallel) items = ocrJob.await()
                     val ready = items
+                    // 4-1) 말풍선 바로 옆에 붙은 글자 줄(예: 위쪽의 全部)이 번역 상자 밖에 살짝 걸쳐 원문이 보이면, 상자를 그 줄까지 넓힙니다.
+                    if (ready != null && label != "오프라인(Gemma 4)") for (item in ready) {
+                        val cx = item.box.centerX()
+                        val cy = item.box.centerY()
+                        if (bubbleItems.any { it.box.contains(cx, cy) }) continue
+                        val idx = bubbleItems.indexOfFirst { b ->
+                            val reach = maxOf(b.glyph, item.glyph) * 2
+                            Rect(b.box).apply { inset(-reach, -reach) }.contains(cx, cy)
+                        }
+                        if (idx < 0) continue
+                        val old = bubbleItems[idx]
+                        val grown = Rect(old.box).apply { union(item.box) }
+                        if (grown.width().toLong() * grown.height() > 1.8 * old.box.width() * old.box.height()) continue
+                        val wider = old.copy(box = grown)
+                        removeBubbleAt(idx)
+                        runCatching { addBubble(wider) }
+                        val at = collected.indexOf(old)
+                        if (at >= 0) collected[at] = wider
+                    }
                     if (ready != null && label != "오프라인(Gemma 4)") {
                         // 모델이 빠뜨린 글자를 기기가 찾은 글자와 대조합니다. 겹침이 아니라 '중심이 말풍선 안에 있는지'로 판단해
                         // 위치가 조금 어긋난 것을 빠진 것으로 오해하지 않게 합니다.
@@ -506,7 +525,7 @@ class OverlayService : Service() {
                                 } else if (dup < 0) sink(b)
                             }
                             try {
-                                engine.translate(shot, crop, { missing }, Tier.STRONG, extra, hybridOnly = true, maxTries = 1, hints = missing)
+                                engine.translate(shot, crop, { missing }, tier, extra, hybridOnly = true, maxTries = 3, hints = missing)
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (e: Stale) {

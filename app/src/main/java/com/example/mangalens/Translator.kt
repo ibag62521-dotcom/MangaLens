@@ -130,6 +130,7 @@ class MangaTranslator {
     private val learned = LinkedHashMap<String, String>() // 앞 페이지에서 알아낸 인물 이름 (원문=한글)
     private val notices = ArrayDeque<String>()
     var lastModel = ""
+    private var lastSlot: String? = null // 방금 성공한 (모델, 키)
         private set
 
     fun update(lang: String, keys: Map<String, List<String>>, glossary: String) {
@@ -187,7 +188,9 @@ class MangaTranslator {
             for (k in 0 until keyCount("gemini")) geminiOrder.forEach { add(Slot(it, k)) }
             order.filter { it.provider != "gemini" }.forEach { c -> for (k in 0 until keyCount(c.provider)) add(Slot(c, k)) }
         }
-        for (s in slots) {
+        // 빠진 글자 보충은 방금 성공한 모델·키부터 시도합니다. (이미 연결돼 있고 쓸 수 있다는 게 확인된 곳)
+        val ordered = if (hybridOnly) slots.sortedBy { if (it.id == lastSlot) 0 else 1 } else slots
+        for (s in ordered) {
             val c = s.c
             if (!usable(c, s.k)) continue
             if ((blockedUntil[s.id] ?: 0L) > SystemClock.elapsedRealtime()) continue
@@ -212,6 +215,7 @@ class MangaTranslator {
                     hybridRequest(c, key, bitmap, crop, items, tracked)
                 }
                 lastModel = "${PROVIDER_NAMES[c.provider]} ${c.model.substringAfterLast('/')}"
+                lastSlot = s.id
                 return
             } catch (e: ApiException) {
                 classify(s, e)
