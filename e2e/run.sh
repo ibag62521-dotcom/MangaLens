@@ -117,14 +117,17 @@ if [ $started = 1 ]; then
   adb shell input tap $BX $BY                  # 짧게 누르기: 메뉴 열기
   sleep 2
   shot ui-2-menu-open
-  tap_text "버튼 숨기기"
+  adb shell input tap 620 600                  # 메뉴의 '버튼 숨기기'
   sleep 3
   shot ui-3-button-hidden
   adb shell cmd statusbar expand-notifications
   sleep 3
   shot ui-4-notification
   adb shell dumpsys notification --noredact | grep -A3 -i "mangalens" | head -40 > $OUT/notification.txt
-  tap_text "버튼 보이기" || tap_text "버튼 보이기"
+  cp /tmp/ui.xml $OUT/ui-notif.xml 2>/dev/null
+  tap_text "일시정지" && sleep 3 && shot ui-4b-paused-from-notification
+  tap_text "다시 시작" && sleep 3
+  tap_text "버튼 보이기"
   sleep 3
   adb shell cmd statusbar collapse
   sleep 2
