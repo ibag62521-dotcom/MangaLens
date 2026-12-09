@@ -130,6 +130,7 @@ class MangaTranslator {
     private val learned = LinkedHashMap<String, String>() // 앞 페이지에서 알아낸 인물 이름 (원문=한글)
     private val notices = ArrayDeque<String>()
     var lastModel = ""
+    var lastTrail = "" // 이번 요청에서 시도한 모델과 결과 (예: 3.8-flash 429 → 3.5-flash-lite ✓)
     private var lastSlot: String? = null // 방금 성공한 (모델, 키)
         private set
 
@@ -182,6 +183,12 @@ class MangaTranslator {
         var emittedAny = false
         val tracked: suspend (Bubble) -> Unit = { b -> emittedAny = true; onBubble(b) }
         var empty: EmptyResult? = null
+        val trail = mutableListOf<String>()
+        fun tag(s: Slot): String {
+            val name = s.c.model.substringAfterLast('/').removePrefix("gemini-")
+            val p = if (s.c.provider == "gemini") "" else "${PROVIDER_NAMES[s.c.provider]} "
+            return p + name + if (keyCount(s.c.provider) > 1) " 키${s.k + 1}" else ""
+        }
         // 제미나이는 키 하나의 모든 모델을 먼저 쓰고, 한도가 차면 다음 키로 넘어갑니다. 다른 서비스는 제미나이 키가 모두 막힌 뒤에 씁니다.
         val geminiOrder = order.filter { it.provider == "gemini" }
         val slots = buildList {
@@ -200,6 +207,8 @@ class MangaTranslator {
             if (attempts >= maxTries) break
             attempts++
             tried = true
+            val t0 = SystemClock.elapsedRealtime()
+            fun took() = "${(SystemClock.elapsedRealtime() - t0) / 100 / 10.0}초"
             try {
                 if (c.provider == "gemini") {
                     try {
@@ -216,10 +225,14 @@ class MangaTranslator {
                 }
                 lastModel = "${PROVIDER_NAMES[c.provider]} ${c.model.substringAfterLast('/')}"
                 lastSlot = s.id
+                trail.add("${tag(s)} ✓")
+                lastTrail = trail.joinToString(" → ")
                 return
             } catch (e: ApiException) {
+                trail.add("${tag(s)} ${when (e.code) { 429 -> "한도"; 503, 500, 502, 504 -> "서버혼잡"; 404 -> "없음"; else -> "${e.code}" }}(${took()})")
                 classify(s, e)
             } catch (e: EmptyResult) {
+                trail.add("${tag(s)} 빈결과(${took()})")
                 blockedUntil[s.id] = SystemClock.elapsedRealtime() + 60_000L
                 empty = e
             } catch (e: java.io.IOException) {
@@ -227,12 +240,16 @@ class MangaTranslator {
                 // 응답이 늦거나 인터넷이 끊긴 경우: 이미 일부를 보여줬다면 거기까지로 하고, 아니면 다음 모델·키로 넘어갑니다.
                 if (emittedAny) {
                     lastModel = "${PROVIDER_NAMES[c.provider]} ${c.model.substringAfterLast('/')}"
+                    trail.add("${tag(s)} 일부만(${took()})")
+                    lastTrail = trail.joinToString(" → ")
                     return
                 }
+                trail.add("${tag(s)} 응답없음(${took()})")
                 blockedUntil[s.id] = SystemClock.elapsedRealtime() + 20_000L
                 netError = true
             }
         }
+        lastTrail = trail.joinToString(" → ")
         if (netError) throw ApiException(599, "인터넷 연결이 불안정해요")
         if (!hasUsable()) throw ApiException(401, "사용할 수 있는 API 키가 없어요")
         if (!tried && empty == null) throw ApiException(429, "지금 시도할 수 있는 모델이 없어요")
@@ -390,6 +407,9 @@ class MangaTranslator {
             - Accuracy first: translate exactly what is written. Do not add, drop or soften anything. Keep negations, questions,
               tense and who-does-what-to-whom correct; when the subject is omitted, infer it from the surrounding bubbles and the picture.
             - Translate EVERY content word: verbs (謝る, 行く…), objects and adverbs must all appear in Korean. Dropping a verb is an error.
+            - Never write a kanji word with its Korean hanja reading when it is an ordinary word: translate the MEANING.
+              人 → 사람 (NOT 인), この人/あの人 → 이 사람/그 사람, 子 → 아이/애 (NOT 자), 方 → 쪽/분, 奴 → 녀석, 前 → 앞/전,
+              大人 → 어른 (NOT 대인), 一人 → 혼자/한 명. Only proper nouns (names) are transliterated.
             - Double negatives keep their meaning: 〜ないやつじゃない = "〜 안 할 사람이 아니다" (= they WOULD do it).
               e.g. あそこで謝りに行かないやつじゃないもの => "거기서 사과하러 안 갈 애가 아니잖아" (NOT "저기에 가지 않는걸").
             - When one sentence runs across bubbles (だってあんたは / あそこで…じゃないもの), translate it as ONE Korean sentence

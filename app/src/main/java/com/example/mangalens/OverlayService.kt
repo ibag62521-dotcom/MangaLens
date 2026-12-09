@@ -458,6 +458,7 @@ class OverlayService : Service() {
 
                     // 3) 번역: 온라인 모델을 장면에 맞게 고르고, 한도가 다 차면 오프라인으로 넘어갑니다.
                     var label = ""
+                    var trail = ""
                     if (useOffline) {
                         if (local == null) throw ApiException(404, "오프라인 모델이 없어요. 앱에서 먼저 받아 주세요")
                         label = "오프라인(Gemma 4)"
@@ -466,6 +467,7 @@ class OverlayService : Service() {
                         try {
                             engine.translate(shot, crop, itemsOf, tier, sink, hints = items)
                             label = engine.lastModel
+                            trail = engine.lastTrail
                         } catch (e: ApiException) {
                             val fallback = if (parallel) ocrJob.await() else items
                             if ((e.code == 429 || e.code == 401 || e.code == 599) && local != null && !fallback.isNullOrEmpty()) {
@@ -509,10 +511,16 @@ class OverlayService : Service() {
                                 wide.contains(item.box.centerX(), item.box.centerY()) || Rect(item.box).intersect(b.box)
                             }
                         }
-                        // 너무 많이 '빠졌다'고 나오면 위치 계산이 틀린 것이니 보충하지 않습니다.
-                        // 모델이 아무것도 못 찾은 경우(collected 없음)에는 글자 인식 결과 전체를 다시 요청합니다.
-                        val limit = if (collected.isEmpty()) Int.MAX_VALUE else maxOf(3, ready.size / 3)
-                        if (missing.isNotEmpty() && missing.size <= limit) {
+                        // 예전에는 '빠진 글자'가 많으면 통째로 포기했는데, 휴대폰 화면·간판처럼 배경에 작은 글자가 많은 장면에서
+                        // 진짜 대사(…完全に 등)까지 버려졌습니다. 이제는 대사 크기의 글자만 골라 최대 8줄까지 보충합니다.
+                        val sizes = collected.map { it.glyph }.sorted()
+                        val ref = if (sizes.isEmpty()) 0 else sizes[sizes.size / 2]
+                        val pick = missing
+                            .filter { ref == 0 || it.glyph >= ref * 0.6 }
+                            .sortedByDescending { it.glyph.toLong() * it.source.length }
+                            .take(if (collected.isEmpty()) 12 else 8)
+                            .sortedBy { ready.indexOf(it) } // 위에서 아래 순서 유지
+                        if (pick.isNotEmpty()) {
                             val extra: suspend (Bubble) -> Unit = { b ->
                                 val placed = snap(b, liveItems)
                                 val dup = duplicateOf(placed)
@@ -525,7 +533,7 @@ class OverlayService : Service() {
                                 } else if (dup < 0) sink(b)
                             }
                             try {
-                                engine.translate(shot, crop, { missing }, Tier.STRONG, extra, hybridOnly = true, maxTries = 3, hints = missing)
+                                engine.translate(shot, crop, { pick }, Tier.STRONG, extra, hybridOnly = true, maxTries = 3, hints = pick)
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (e: Stale) {
@@ -542,7 +550,9 @@ class OverlayService : Service() {
                         while (cache.size > 6) cache.removeLast()
                     }
                     toast("$label · ${if (scene.isEmpty()) "" else "$scene · "}말풍선 ${count}개 · ${(SystemClock.elapsedRealtime() - started) / 100 / 10.0}초" +
-                        "\n글자 인식 ${if (ocrMs < 0) "-" else "${ocrMs / 100 / 10.0}초"} · 첫 말풍선 ${if (firstMs < 0) "-" else "${firstMs / 100 / 10.0}초"}")
+                        "\n글자 인식 ${if (ocrMs < 0) "-" else "${ocrMs / 100 / 10.0}초"} · 첫 말풍선 ${if (firstMs < 0) "-" else "${firstMs / 100 / 10.0}초"}" +
+                        // 앞 모델이 실패해 다음 모델로 넘어갔다면 그 이유를 보여줍니다. (429=한도, 503=서버 혼잡, 시간초과 등)
+                        (if (trail.contains("→")) "\n시도: $trail" else ""))
                 } catch (e: Stale) {
                     staleCount++
                     if (staleCount >= 2) toast("화면이 계속 바뀌는 것으로 보여 변화 감지를 잠시 끕니다")

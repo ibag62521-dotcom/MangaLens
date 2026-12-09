@@ -65,6 +65,8 @@ fun translationPrompt(
         "- Translate the meaning and feeling, not word by word, in natural colloquial Korean. Keep 반말/존댓말 consistent per speaker.\n" +
         "- Translate EVERY content word (verbs, objects, adverbs); dropping a verb is an error. Double negatives keep their meaning: " +
         "〜ないやつじゃない = \"〜 안 할 사람이 아니다\" (e.g. あそこで謝りに行かないやつじゃないもの => \"거기서 사과하러 안 갈 애가 아니잖아\").\n" +
+        "- Translate kanji words by MEANING, never by Korean hanja reading: 人 → 사람 (NOT 인), あの人 → 그 사람, 子 → 아이 (NOT 자), " +
+        "大人 → 어른, 一人 → 혼자. Only names are transliterated.\n" +
         "- A sentence running across several lines must read as one Korean sentence split across them in order.\n" +
         "- Correct Korean word spacing (띄어쓰기). Keep \"…\", \"!\" and \"?\". Short enough for a speech bubble. No notes.\n" +
         "- Output ONLY a JSON array of exactly ${items.size} Korean strings in the same order.\n\n" +
