@@ -140,6 +140,15 @@ class MangaTranslator {
         this.glossary = glossary
     }
 
+    /** 쓸 수 없는 모델 목록을 저장해 두었다가, 다음에 켤 때 다시 시도하느라 시간을 쓰지 않게 합니다. */
+    fun saveState(): String = (missing.map { "m:$it" } + plain.map { "p:$it" }).joinToString("\n")
+    fun loadState(s: String) = s.lines().forEach {
+        when {
+            it.startsWith("m:") -> missing.add(it.substring(2))
+            it.startsWith("p:") -> plain.add(it.substring(2))
+        }
+    }
+
     fun takeNotices(): List<String> {
         val all = notices.toList()
         notices.clear()

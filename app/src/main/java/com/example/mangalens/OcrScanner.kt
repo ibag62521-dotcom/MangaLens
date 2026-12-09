@@ -133,6 +133,15 @@ class OcrScanner(private val lang: String) {
         return colors[colors.size / 2]
     }
 
+    /** 글자 인식 모델은 처음 쓸 때 불러오느라 느립니다. 미리 한 번 돌려 둡니다. */
+    suspend fun warmUp() {
+        runCatching {
+            val blank = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.WHITE) }
+            recognizer.process(InputImage.fromBitmap(blank, 0)).await()
+            blank.recycle()
+        }
+    }
+
     fun close() = recognizer.close()
 
     companion object {

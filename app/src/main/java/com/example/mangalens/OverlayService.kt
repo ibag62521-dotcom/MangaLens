@@ -70,6 +70,38 @@ class OverlayService : Service() {
     private var button: TextView? = null
     private val bubbleViews = mutableListOf<View>()
     private val bubbleRects = mutableListOf<Rect>()
+    private val bubbleItems = mutableListOf<Bubble>()
+
+    // 같은 대사가 두 번 오면(본 번역 + 보충 번역, 모델의 중복 출력) 옆으로 밀어 붙이지 않고 하나만 남깁니다.
+    private fun norm(s: String) = s.filter { it.isLetterOrDigit() }
+    private fun sameText(a: String, b: String): Boolean {
+        val x = norm(a)
+        val y = norm(b)
+        if (x.isEmpty() || y.isEmpty()) return false
+        if (x == y) return true
+        val (short, long) = if (x.length <= y.length) x to y else y to x
+        return short.length >= 4 && long.contains(short)
+    }
+    private fun near(a: Rect, b: Rect): Boolean {
+        val reach = maxOf(a.width(), a.height(), b.width(), b.height()) * 2.5
+        val dx = (a.centerX() - b.centerX()).toDouble()
+        val dy = (a.centerY() - b.centerY()).toDouble()
+        return dx * dx + dy * dy < reach * reach
+    }
+    private fun heavyOverlap(a: Rect, b: Rect): Boolean {
+        val smaller = minOf(a.width().toLong() * a.height(), b.width().toLong() * b.height())
+        return smaller > 0 && overlapArea(a, b) > 0.5 * smaller
+    }
+    /** 이미 화면에 있는 같은 말풍선의 번호, 없으면 -1 */
+    private fun duplicateOf(b: Bubble): Int = bubbleItems.indexOfFirst {
+        (sameText(it.text, b.text) && near(it.box, b.box)) || heavyOverlap(it.box, b.box)
+    }
+    private fun removeBubbleAt(i: Int) {
+        runCatching { wm.removeView(bubbleViews[i]) }
+        bubbleViews.removeAt(i)
+        bubbleRects.removeAt(i)
+        bubbleItems.removeAt(i)
+    }
     private var reader: ImageReader? = null
     @Volatile private var frame: Bitmap? = null
     private var loop: Job? = null
@@ -152,10 +184,15 @@ class OverlayService : Service() {
             "github" to list("key_github"),
             "openrouter" to list("key_openrouter")
         )
-        (cloud ?: MangaTranslator().also { cloud = it }).update(lang, keys, glossary)
+        (cloud ?: MangaTranslator().also { m ->
+            cloud = m
+            // 하루 안에 확인한 '쓸 수 없는 모델' 목록은 다시 시도하지 않습니다.
+            val state = getSharedPreferences("models", MODE_PRIVATE)
+            if (System.currentTimeMillis() - state.getLong("at", 0L) < 24 * 3600_000L) m.loadState(state.getString("state", "").orEmpty())
+        }).update(lang, keys, glossary)
         if (scanner == null || scannerLang != lang) {
             scanner?.close()
-            scanner = OcrScanner(lang)
+            scanner = OcrScanner(lang).also { sc -> scope.launch(Dispatchers.Default) { sc.warmUp() } }
             scannerLang = lang
         }
         val path = modelPath(prefs)
@@ -407,7 +444,7 @@ class OverlayService : Service() {
                         // 모델이 알려 준 위치는 약간 어긋날 수 있어서, 기기가 찾은 글자 영역까지 넓혀 원문이 삐져나오지 않게 합니다.
                         val bubble = snap(raw, liveItems)
                         // 화면의 상당 부분을 덮는 비정상적으로 큰 상자는 그리지 않습니다.
-                        if (bubble.box.width().toLong() * bubble.box.height() <= 0.12 * shot.width * shot.height) {
+                        if (bubble.box.width().toLong() * bubble.box.height() <= 0.12 * shot.width * shot.height && duplicateOf(bubble) < 0) {
                             count++
                             if (firstMs < 0) firstMs = SystemClock.elapsedRealtime() - started
                             collected.add(bubble)
@@ -457,8 +494,17 @@ class OverlayService : Service() {
                         // 모델이 아무것도 못 찾은 경우(collected 없음)에는 글자 인식 결과 전체를 다시 요청합니다.
                         val limit = if (collected.isEmpty()) Int.MAX_VALUE else maxOf(3, ready.size / 3)
                         if (missing.isNotEmpty() && missing.size <= limit) {
-                            val have = collected.map { it.text }.toSet()
-                            val extra: suspend (Bubble) -> Unit = { b -> if (b.text !in have) sink(b) }
+                            val extra: suspend (Bubble) -> Unit = { b ->
+                                val placed = snap(b, liveItems)
+                                val dup = duplicateOf(placed)
+                                if (dup >= 0 && sameText(bubbleItems[dup].text, placed.text)) {
+                                    // 같은 대사가 엉뚱한 자리에 먼저 붙었던 것: 글자 인식 위치에 다시 붙입니다.
+                                    val old = bubbleItems[dup]
+                                    removeBubbleAt(dup)
+                                    if (collected.remove(old)) count--
+                                    sink(b)
+                                } else if (dup < 0) sink(b)
+                            }
                             try {
                                 engine.translate(shot, crop, { missing }, Tier.STRONG, extra, hybridOnly = true, maxTries = 1, hints = missing)
                             } catch (e: CancellationException) {
@@ -516,6 +562,11 @@ class OverlayService : Service() {
                     nextRequest = SystemClock.elapsedRealtime() + 15000
                 } finally {
                     // 키 오류 같은 알림은 결과 메시지와 함께 보여줍니다.
+                    runCatching {
+                        val st = engine.saveState()
+                        val p = getSharedPreferences("models", MODE_PRIVATE)
+                        if (st != p.getString("state", "")) p.edit().putString("state", st).putLong("at", System.currentTimeMillis()).apply()
+                    }
                     val notes = engine.takeNotices()
                     if (notes.isNotEmpty()) toast(notes.joinToString("\n") + "\n" + lastStatus)
                     button?.text = if (paused) "▶" else "Ⅱ"
@@ -669,6 +720,7 @@ class OverlayService : Service() {
         wm.addView(view, lp)
         bubbleViews.add(view)
         bubbleRects.add(Rect(lp.x, lp.y, lp.x + width, lp.y + height))
+        bubbleItems.add(bubble)
         // 버튼이 말풍선에 가려지지 않게 맨 위로 올립니다.
         button?.let {
             val blp = it.layoutParams
@@ -719,6 +771,7 @@ class OverlayService : Service() {
         bubbleViews.forEach { wm.removeView(it) }
         bubbleViews.clear()
         bubbleRects.clear()
+        bubbleItems.clear()
     }
 
     // 토스트는 금방 사라져서, 상태를 화면 위쪽에 잠시 띄웁니다. (터치는 통과)
