@@ -94,7 +94,7 @@ class OcrScanner(private val lang: String) {
         val (tiny, big) = if (a.glyph < b.glyph) a to b else b to a
         val kana = tiny.text.isNotEmpty() && tiny.text.all { it in '\u3040'..'\u30ff' || it == 'ー' }
         val tight = Rect(big.box).apply { inset(-(big.glyph * 0.4f).toInt(), -(big.glyph * 0.4f).toInt()) }
-        return lang == "ja" && kana && Rect.intersects(tight, tiny.box)f
+        return lang == "ja" && kana && Rect.intersects(tight, tiny.box)
     }
 
     // 세로쓰기는 오른쪽 줄부터, 같은 줄 안에서는 위에서 아래로 읽습니다. (후리가나 조각들도 같은 순서)
