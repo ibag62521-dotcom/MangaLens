@@ -4,11 +4,24 @@ plugins {
 android {
     namespace = "com.example.mangalens"
     compileSdk = 36
+    // 고정 서명 키: 빌드마다 같은 키로 서명해야 앱을 지우지 않고 덮어써서 업데이트할 수 있습니다.
+    signingConfigs {
+        create("fixed") {
+            storeFile = file("mangalens.keystore")
+            storePassword = "mangalens"
+            keyAlias = "mangalens"
+            keyPassword = "mangalens"
+        }
+    }
+    buildTypes {
+        getByName("debug") { signingConfig = signingConfigs.getByName("fixed") }
+    }
     defaultConfig {
         applicationId = "com.example.mangalens"
         minSdk = 30
         targetSdk = 34
-        versionCode = 1
+        // 빌드할 때마다 올라가는 번호여야 업데이트로 설치됩니다. (CI 실행 번호)
+        versionCode = (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1) + 100
         versionName = "1.0"
         // 갤럭시는 모두 arm64라서, 쓰지 않는 CPU용 라이브러리를 빼 파일 크기를 줄입니다.
         ndk { abiFilters += "arm64-v8a" }
