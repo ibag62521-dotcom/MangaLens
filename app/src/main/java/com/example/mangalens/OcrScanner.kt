@@ -37,7 +37,10 @@ class OcrScanner(private val lang: String) {
             val small = readTiles(region)
             // 큰 글자(강조 대사·제목): 화면 전체를 원래 크기로 한 번 더 읽습니다. 크게 키운 조각에서는 놓치기 쉬운 큰 글씨를 잡습니다.
             val large = recognize(region, 1f, 0)
-            merge(small, large)
+            // 아주 큰 글씨(제목, 「それで十分」 같은 강조 대사, 손글씨 외침)는 글자 인식기가 오히려 못 찾습니다.
+            // 화면을 절반으로 줄여 한 번 더 읽으면 보통 크기가 되어 잡힙니다.
+            val huge = recognize(region, 0.5f, 0)
+            merge(small, large + huge.filter { it.glyph >= 70 })
         } finally {
             region.recycle()
         }
@@ -84,7 +87,7 @@ class OcrScanner(private val lang: String) {
 
     /** 한 장의 그림을 배율 scale로 키워 읽고, 원래 좌표(세로로 dy만큼 내려간 위치)로 되돌립니다. */
     private suspend fun recognize(src: Bitmap, scale: Float, dy: Int): List<OcrLine> {
-        val input = if (scale > 1.01f) Bitmap.createScaledBitmap(src, (src.width * scale).toInt(), (src.height * scale).toInt(), true) else src
+        val input = if (kotlin.math.abs(scale - 1f) > 0.01f) Bitmap.createScaledBitmap(src, (src.width * scale).toInt(), (src.height * scale).toInt(), true) else src
         try {
             val result = recognizer.process(InputImage.fromBitmap(input, 0)).await()
             val k = if (input === src) 1f else scale
