@@ -467,7 +467,8 @@ class MangaTranslator {
                 .put("contents", JSONArray().put(JSONObject().put("parts", parts)))
                 .put("generationConfig", JSONObject().put("responseMimeType", "application/json").put("temperature", 0.2).put("topP", 0.9).apply {
                     // 번역에는 깊은 추론이 필요 없으니 생각 시간을 최소로 해서 빠르게 받습니다.
-                    if (fast) put("thinkingConfig", JSONObject().put("thinkingLevel", if (tier == Tier.STRONG) "low" else "minimal"))
+                    // 생각 단계가 길면 첫 말풍선이 늦게 옵니다(실측에서 12초 넘게 무응답). 원문을 먼저 옮겨 적고 번역하게 했으므로 최소로 둡니다.
+                    if (fast) put("thinkingConfig", JSONObject().put("thinkingLevel", "minimal"))
                 })
 
             val url = URL("https://generativelanguage.googleapis.com/v1beta/models/${c.model}:streamGenerateContent?alt=sse")
