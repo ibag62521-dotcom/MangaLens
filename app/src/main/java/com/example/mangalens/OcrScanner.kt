@@ -184,18 +184,19 @@ class OcrScanner(private val lang: String) {
     /** 조각 읽기 결과를 기준으로, 겹쳐 두 번 읽힌 줄은 하나로, 잘린 줄은 이어 붙이고, 전체 읽기에서만 잡힌 큰 글자를 더합니다. */
     private fun merge(tiles: List<OcrLine>, whole: List<OcrLine>): List<OcrLine> {
         val kept = mutableListOf<OcrLine>()
-        for (l in tiles.sortedByDescending { it.text.length }) {
-            val i = kept.indexOfFirst { k -> overlap(k.box, l.box) > 0 }
-            if (i < 0) { kept += l; continue }
-            val k = kept[i]
+        fun staggered(k: OcrLine, l: OcrLine): Boolean {
             val g = maxOf(k.glyph, l.glyph) / 2
-            val staggered = if (k.vertical || l.vertical)
+            return if (k.vertical || l.vertical)
                 (k.box.top < l.box.top - g && k.box.bottom < l.box.bottom - g) || (l.box.top < k.box.top - g && l.box.bottom < k.box.bottom - g)
             else
                 (k.box.left < l.box.left - g && k.box.right < l.box.right - g) || (l.box.left < k.box.left - g && l.box.right < k.box.right - g)
+        }
+        for (l in tiles.sortedByDescending { it.text.length }) {
+            // 잘린 자리에 걸친 같은 줄의 다른 조각이면 이어 붙이고, 같은 줄을 두 번 읽은 것이면(60% 이상 겹침) 긴 쪽만 남깁니다.
+            val piece = kept.indexOfFirst { k -> collinear(k, l) && staggered(k, l) }
             when {
-                collinear(k, l) && staggered -> kept[i] = stitch(k, l)
-                overlap(k.box, l.box) * 10 >= minOf(area(k.box), area(l.box)) * 6 -> {} // 같은 줄을 두 번 읽음: 긴 쪽만 남김
+                piece >= 0 -> kept[piece] = stitch(kept[piece], l)
+                kept.any { k -> overlap(k.box, l.box) * 10 >= minOf(area(k.box), area(l.box)) * 6 } -> {}
                 else -> kept += l
             }
         }
