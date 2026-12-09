@@ -44,7 +44,6 @@ private val CANDIDATES = listOf(
     Candidate("gemini", "gemini-3.8-flash"),
     Candidate("gemini", "gemini-3-flash-preview"),
     Candidate("groq", "qwen/qwen3.8-27b"),
-    Candidate("groq", "meta-llama/llama-4-scout-17b-16e-instruct"),
     Candidate("mistral", "mistral-small-latest"),
     Candidate("openrouter", "openrouter/free"),
     Candidate("openrouter", "qwen/qwen2.5-vl-72b-instruct:free")
@@ -53,14 +52,12 @@ private val CANDIDATES = listOf(
 private val LIGHT_ORDER = listOf(
     "gemini:gemini-3.5-flash-lite", "gemini:gemini-3.1-flash-lite", "gemini:gemini-3.6-flash", "gemini:gemini-3.8-flash",
     "gemini:gemini-3-flash-preview", "groq:qwen/qwen3.8-27b", "mistral:mistral-small-latest",
-    "groq:meta-llama/llama-4-scout-17b-16e-instruct",
     "openrouter:qwen/qwen2.5-vl-72b-instruct:free", "openrouter:openrouter/free"
 )
 private val STRONG_ORDER = listOf(
     "gemini:gemini-3.8-flash", "gemini:gemini-3.6-flash", "groq:qwen/qwen3.8-27b",
     "mistral:mistral-small-latest", "gemini:gemini-3-flash-preview", "gemini:gemini-3.5-flash-lite",
-    "gemini:gemini-3.1-flash-lite", "groq:meta-llama/llama-4-scout-17b-16e-instruct",
-    "openrouter:qwen/qwen2.5-vl-72b-instruct:free", "openrouter:openrouter/free"
+    "gemini:gemini-3.1-flash-lite", "openrouter:qwen/qwen2.5-vl-72b-instruct:free", "openrouter:openrouter/free"
 )
 
 private val PROVIDER_NAMES = mapOf(
