@@ -7,6 +7,7 @@ on:
       pages: { description: "넘겨 볼 페이지 수", required: false, default: "3" }
       mock: { description: "번역 서버 없이 인식·배치만 점검 (1/0)", required: false, default: "1" }
       assets_key: { description: "원본 스크린샷 묶음 열쇠", required: false, default: "" }
+      gemini_key: { description: "테스트용 Gemini 키", required: false, default: "" }
 permissions:
   contents: write
 concurrency:
@@ -35,12 +36,18 @@ jobs:
           fi
           echo "URL=$URL"
           echo "url=$URL" >> "$GITHUB_OUTPUT"
-      - name: Unpack test pages
-        env:
-          KEY: ${{ github.event.inputs.assets_key }}
+      # 열쇠·키는 로그에 펼쳐 보이지 않도록 실행 정보 파일에서 직접 읽고 바로 가립니다.
+      - name: Read secrets from inputs
         run: |
+          G=$(jq -r '.inputs.gemini_key // ""' "$GITHUB_EVENT_PATH")
+          A=$(jq -r '.inputs.assets_key // ""' "$GITHUB_EVENT_PATH")
+          [ -n "$G" ] && echo "::add-mask::$G" && echo "GEMINI_KEY=$G" >> "$GITHUB_ENV"
+          [ -n "$A" ] && echo "::add-mask::$A" && echo "ASSETS_KEY=$A" >> "$GITHUB_ENV"
+          true
+      - name: Unpack test pages
+        run: |
+          KEY="$ASSETS_KEY"
           [ -z "$KEY" ] && exit 0
-          echo "::add-mask::$KEY"
           openssl enc -d -aes-256-cbc -pbkdf2 -pass "pass:$KEY" -in e2e/assets.enc -out /tmp/assets.tgz
           mkdir -p e2e-pages && tar xzf /tmp/assets.tgz -C e2e-pages --strip-components=1
           ls e2e-pages

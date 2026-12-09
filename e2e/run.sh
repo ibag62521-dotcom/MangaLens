@@ -36,7 +36,8 @@ cat > /tmp/settings.xml <<XML
 <map>
     <string name="lang">ja</string>
     <string name="mode">${E2E_MODE:-auto}</string>
-    <string name="e2e_mock">${E2E_MOCK:-1}</string>
+    <string name="e2e_mock">$([ -n "$GEMINI_KEY" ] && echo 0 || echo "${E2E_MOCK:-1}")</string>
+    <string name="key">$GEMINI_KEY</string>
 </map>
 XML
 adb push /tmp/settings.xml /data/local/tmp/settings.xml
@@ -82,7 +83,7 @@ if [ -d e2e-pages ]; then
   done
 fi
 
-# 2) 실제 만화 사이트에서 확인합니다.
+# 2) 실제 만화 사이트에서 확인합니다. (세로 읽기 모드로 바꿔 스크롤하며 넘깁니다)
 if [ -n "$URL" ]; then
   adb shell am start -a android.intent.action.VIEW -d "$URL" com.android.chrome
   sleep 20
@@ -90,16 +91,19 @@ if [ -n "$URL" ]; then
   sleep 10
   dismiss
   cp /tmp/ui.xml $OUT/ui-site.xml 2>/dev/null
-  shot site-p1-a-original
+  shot site-0-loaded
+  tap_text "タテ読み" || adb shell input tap 830 1770
+  sleep 8
+  shot site-1-vertical
   start_app
-  sleep 60
+  sleep 70
   dismiss
   shot site-p1-b-translated
   for i in $(seq 2 $PAGES); do
-    adb shell input tap 60 1300
+    adb shell input swipe 540 1700 540 700 600
     sleep 8
     shot "site-p${i}-a-original"
-    sleep 60
+    sleep 70
     dismiss
     shot "site-p${i}-b-translated"
   done
