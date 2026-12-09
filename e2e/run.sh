@@ -7,6 +7,17 @@ PKG=com.example.mangalens
 URL="$E2E_URL"
 PAGES="${E2E_PAGES:-4}"
 shot() { adb exec-out screencap -p > "$OUT/$1.png"; }
+# 화면에 그 글자가 있으면 누릅니다 (Chrome 안내 창 닫기 등)
+tap_text() {
+  adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1
+  adb pull /sdcard/ui.xml /tmp/ui.xml >/dev/null 2>&1 || return 1
+  local b=$(grep -oE "text=\"$1\"[^>]*bounds=\"\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]\"" /tmp/ui.xml | grep -oE '\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]' | head -1)
+  [ -z "$b" ] && return 1
+  local n=($(echo "$b" | grep -oE '[0-9]+'))
+  adb shell input tap $(( (n[0]+n[2])/2 )) $(( (n[1]+n[3])/2 ))
+  echo "tapped $1"
+}
+dismiss() { for t in "No thanks" "No, thanks" "Accept &amp; continue" "同意する" "閉じる" "OK" "Got it"; do tap_text "$t" && sleep 2; done; }
 
 adb wait-for-device
 adb shell 'while [ "$(getprop sys.boot_completed)" != "1" ]; do sleep 2; done'
@@ -34,16 +45,16 @@ adb shell pm list packages > $OUT/packages.txt
 adb shell 'echo "_ --disable-fre --no-default-browser-check --no-first-run" > /data/local/tmp/chrome-command-line'
 adb shell am set-debug-app --persistent com.android.chrome
 adb shell am start -a android.intent.action.VIEW -d "$URL" com.android.chrome
-sleep 30
+sleep 20
+dismiss
+sleep 10
+dismiss
 shot 00-site
-# 사이트의 안내 창이 있으면 닫기 위해 화면 가운데를 한 번 누릅니다.
-adb shell input tap 540 1200
-sleep 4
-shot 01-site-tap
 
 adb logcat -c
 adb shell am start -n $PKG/.MainActivity --ez autostart true
 sleep 10
+dismiss
 shot 02-started
 adb shell dumpsys activity services $PKG | head -20 > $OUT/service.txt
 sleep 50
@@ -57,5 +68,6 @@ for i in $(seq 2 $PAGES); do
   shot "p${i}-b-translated"
 done
 adb logcat -d -v time -s MangaLens:I AndroidRuntime:E > $OUT/log.txt
+adb logcat -d -v time | grep -v -E "chatty|Finsky|GoogleApi" | tail -3000 > $OUT/all.txt
 adb logcat -d -v time *:E | tail -200 > $OUT/errors.txt
 ls -la $OUT

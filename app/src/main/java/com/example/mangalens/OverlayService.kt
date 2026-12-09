@@ -256,7 +256,8 @@ class OverlayService : Service() {
 
     // 화면이 바뀔 때마다 최신 프레임을 저장해 둡니다.
     private fun attachReader() {
-        val vd = display ?: return
+        val vd = display ?: return mlog("attachReader: display 없음")
+        mlog("attachReader")
         val bounds = wm.maximumWindowMetrics.bounds
         val w = bounds.width()
         val h = bounds.height()
@@ -338,9 +339,15 @@ class OverlayService : Service() {
             var staleCount = 0
             var sigFrame: Bitmap? = null
             var sigCache: IntArray? = null
+            var beat = 0L
+            mlog("loop 시작 mode=$mode lang=$lang")
             while (isActive) {
               try {
                 delay(150)
+                if (SystemClock.elapsedRealtime() - beat > 5000) {
+                    beat = SystemClock.elapsedRealtime()
+                    mlog("상태: frame=${frame?.let { "${it.width}x${it.height}" }} stable=$stable done=${done != null} paused=$paused bubbles=${bubbleViews.size} next=${nextRequest - beat}")
+                }
                 // 시작 직후 첫 화면이 안 들어오는 경우를 대비합니다. 화면이 안 바뀌면 캡처가 멈춰 있을 수 있어서, 프레임이 없으면 캡처를 다시 연결합니다.
                 if (frame == null && SystemClock.elapsedRealtime() - frameCheckedAt > 1500) {
                     frameCheckedAt = SystemClock.elapsedRealtime()

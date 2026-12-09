@@ -28,8 +28,8 @@ jobs:
           URL="${{ github.event.inputs.url }}"
           if [ -z "$URL" ]; then
             curl -sL -A "Mozilla/5.0 (Linux; Android 13; Pixel 6) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36" https://pocket.shonenmagazine.com/ -o top.html
-            grep -oE '(https://pocket.shonenmagazine.com)?/(episode|title)/[0-9A-Za-z_-]+' top.html | sort | uniq -c | sort -rn | head -20
-            URL=$(grep -oE '(https://pocket.shonenmagazine.com)?/episode/[0-9A-Za-z_-]+' top.html | head -1)
+            grep -oE 'href="[^"]*episode[^"]*"' top.html | sort | uniq -c | sort -rn | head -20
+            URL=$(grep -oE 'href="[^"]*episode/[^"]*"' top.html | head -1 | sed -E 's/^href="//; s/"$//')
             case "$URL" in /*) URL="https://pocket.shonenmagazine.com$URL";; esac
           fi
           echo "URL=$URL"
@@ -56,6 +56,9 @@ jobs:
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
           script: bash e2e/run.sh
+      - name: Keep page list
+        if: always()
+        run: mkdir -p e2e-out && cp top.html e2e-out/ 2>/dev/null || true
       # 저장소가 공개라서, 만화 화면이 담긴 결과는 공개키로 암호화해 e2e-results 브랜치에 올립니다.
       - name: Publish encrypted results
         if: always()
