@@ -611,10 +611,13 @@ class MangaTranslator {
             val tall = lang == "ja" && union.height() > union.width() * 1.6f
             return Bubble(union, text, glyphs[glyphs.size / 2], tall || items.count { it.vertical } * 2 > items.size, items[0].background)
         }
-        // 같은 말풍선의 줄들은 간격이 좀 떨어져 있어도 하나로 봅니다. 말풍선 두 개 이상 크기만큼 멀어야 따로 나눕니다.
-        val clusters = OcrScanner.clusters(picked, 3.5f).sortedBy { c -> c.minOf { picked.indexOf(it) } }
+        // 글자 인식이 이미 말풍선 단위로 묶어 두므로, 글자 1.5개 폭 넘게 떨어진 덩어리는 다른 말풍선으로 봅니다.
+        // (실측: 모델이 이웃한 두 말풍선을 한 항목으로 번역하면 예전에는 두 말풍선을 큰 상자 하나로 덮었습니다)
+        val clusters = OcrScanner.clusters(picked, 1.5f).sortedBy { c -> c.minOf { picked.indexOf(it) } }
         if (clusters.size == 1) return listOf(make(picked, ko))
-        val words = ko.split(" ").filter { it.isNotEmpty() }
+        // 문장이 말풍선 수만큼 있으면 문장 단위로 나눕니다. 아니면 어절 단위로 글자 수에 비례해 나눕니다.
+        val sentences = ko.split(Regex("(?<=[.?!…~♪]) +")).filter { it.isNotBlank() }
+        val words = if (sentences.size >= clusters.size) sentences else ko.split(" ").filter { it.isNotEmpty() }
         if (words.size < clusters.size) return listOf(make(clusters.maxBy { c -> c.sumOf { it.source.length } }, ko))
         val weights = clusters.map { c -> c.sumOf { it.source.length }.coerceAtLeast(1) }
         val total = weights.sum()
