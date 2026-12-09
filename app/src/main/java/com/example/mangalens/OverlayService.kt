@@ -511,26 +511,46 @@ class OverlayService : Service() {
                                 wide.contains(item.box.centerX(), item.box.centerY()) || Rect(item.box).intersect(b.box)
                             }
                         }
-                        // 예전에는 '빠진 글자'가 많으면 통째로 포기했는데, 휴대폰 화면·간판처럼 배경에 작은 글자가 많은 장면에서
-                        // 진짜 대사(…完全に 등)까지 버려졌습니다. 이제는 대사 크기의 글자만 골라 최대 8줄까지 보충합니다.
+                        // 예전에는 '빠진 글자'가 많으면 통째로 포기해 진짜 대사(…完全に 등)까지 버려졌습니다.
+                        // 이제는 작은 글자(그림 속 휴대폰 화면의 대사 등)도 포함해 최대 14줄을 보충합니다. 점 같은 잡티만 뺍니다.
                         val sizes = collected.map { it.glyph }.sorted()
                         val ref = if (sizes.isEmpty()) 0 else sizes[sizes.size / 2]
                         val pick = missing
-                            .filter { ref == 0 || it.glyph >= ref * 0.6 }
+                            .filter { ref == 0 || it.glyph >= ref * 0.3 }
                             .sortedByDescending { it.glyph.toLong() * it.source.length }
-                            .take(if (collected.isEmpty()) 12 else 8)
+                            .take(14)
                             .sortedBy { ready.indexOf(it) } // 위에서 아래 순서 유지
                         if (pick.isNotEmpty()) {
                             val extra: suspend (Bubble) -> Unit = { b ->
                                 val placed = snap(b, liveItems)
                                 val dup = duplicateOf(placed)
-                                if (dup >= 0 && sameText(bubbleItems[dup].text, placed.text)) {
-                                    // 같은 대사가 엉뚱한 자리에 먼저 붙었던 것: 글자 인식 위치에 다시 붙입니다.
-                                    val old = bubbleItems[dup]
-                                    removeBubbleAt(dup)
-                                    if (collected.remove(old)) count--
-                                    sink(b)
-                                } else if (dup < 0) sink(b)
+                                val old = if (dup >= 0) bubbleItems[dup] else null
+                                val oldLen = old?.let { norm(it.text).length } ?: 0
+                                val newLen = norm(placed.text).length
+                                when {
+                                    old == null -> sink(b)
+                                    !sameText(old.text, placed.text) -> {} // 같은 자리에 다른 번역: 먼저 것을 둡니다
+                                    oldLen * 10 <= newLen * 12 -> {
+                                        // 같은 대사가 엉뚱한 자리에 먼저 붙었던 것: 글자 인식 위치에 다시 붙입니다.
+                                        removeBubbleAt(dup)
+                                        if (collected.remove(old)) count--
+                                        sink(b)
+                                    }
+                                    else -> {
+                                        // 이미 붙은 긴 번역이 이 부분(예: 큰 글씨 それで十分 = 그걸로 충분해)까지 포함하고 있음:
+                                        // 짧은 번역으로 바꾸지 않고, 긴 번역의 상자를 이 원문까지 덮도록 넓힙니다.
+                                        val grown = Rect(old.box).apply { union(placed.box) }
+                                        val a1 = old.box.width().toLong() * old.box.height()
+                                        val a2 = placed.box.width().toLong() * placed.box.height()
+                                        if (grown.width().toLong() * grown.height() <= 2.5 * (a1 + a2)) {
+                                            val wider = old.copy(box = grown, glyph = minOf(old.glyph, placed.glyph))
+                                            removeBubbleAt(dup)
+                                            runCatching { addBubble(wider) }
+                                            val at = collected.indexOf(old)
+                                            if (at >= 0) collected[at] = wider
+                                        }
+                                    }
+                                }
                             }
                             try {
                                 engine.translate(shot, crop, { pick }, Tier.STRONG, extra, hybridOnly = true, maxTries = 3, hints = pick)

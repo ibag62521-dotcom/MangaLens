@@ -404,6 +404,8 @@ class MangaTranslator {
             - Personal names: furigana is printed per kanji, so read ALL of it in order and never drop a syllable
               (e.g. 薫子 with かおる above 薫 and こ above 子 => かおるこ => 카오루코, NOT 카오코; 昴 with すばる => 스바루).
               Write names the way official Korean releases do and keep them identical on every page.
+            - Different kanji = a different person. Use a known name only when the kanji are exactly the same
+              (颯太郎 = 소타로 is NOT 凛太郎 = 린타로). Read each new name from its own kanji/furigana.
             - Accuracy first: translate exactly what is written. Do not add, drop or soften anything. Keep negations, questions,
               tense and who-does-what-to-whom correct; when the subject is omitted, infer it from the surrounding bubbles and the picture.
             - Translate EVERY content word: verbs (謝る, 行く…), objects and adverbs must all appear in Korean. Dropping a verb is an error.

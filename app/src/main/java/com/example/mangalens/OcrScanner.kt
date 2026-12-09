@@ -32,33 +32,26 @@ class OcrScanner(private val lang: String) {
 
     suspend fun scan(bitmap: Bitmap, crop: Rect): List<OcrItem> {
         val region = Bitmap.createBitmap(bitmap, crop.left, crop.top, crop.width(), crop.height())
-        // 후리가나 같은 작은 글자는 키워서 읽어야 정확합니다. 화면이 작으면 1.5배로 키워 인식합니다.
-        // 해상도가 높은 폰에서는 글자 인식이 오래 걸리므로, 키운 뒤의 긴 변이 3300px을 넘지 않게 배율을 줄입니다.
-        val scale = minOf(1.5f, 3300f / maxOf(region.width, region.height)).let { if (it < 1.05f) 1f else it }
-        val input = if (scale > 1f) Bitmap.createScaledBitmap(
-            region, (region.width * scale).toInt(), (region.height * scale).toInt(), true
-        ) else region
-        val result = try {
-            recognizer.process(InputImage.fromBitmap(input, 0)).await()
+        val raw = try {
+            // 작은 글자(후리가나·작은 대사·그림 속 글씨): 화면을 칸 사이 흰 여백에서 위아래로 나눠 2배로 키워 읽습니다.
+            val small = readTiles(region)
+            // 큰 글자(강조 대사·제목): 화면 전체를 원래 크기로 한 번 더 읽습니다. 크게 키운 조각에서는 놓치기 쉬운 큰 글씨를 잡습니다.
+            val large = recognize(region, 1f, 0)
+            merge(small, large)
         } finally {
-            if (input !== region) input.recycle()
             region.recycle()
         }
-        val lines = result.textBlocks.flatMap { it.lines }.mapNotNull { line ->
-            val b = line.boundingBox ?: return@mapNotNull null
-            val box = Rect((b.left / scale).toInt(), (b.top / scale).toInt(), (b.right / scale).toInt(), (b.bottom / scale).toInt())
-            OcrLine(box.apply { offset(crop.left, crop.top) }, line.text)
-        }
+        val lines = raw.map { OcrLine(Rect(it.box).apply { offset(crop.left, crop.top) }, it.text) }
         return group(lines).mapNotNull { members ->
             // 후리가나(한자 옆 작은 글자)는 본문에서 빼고, 이름 읽는 법 힌트로만 씁니다.
-            val largest = members.maxOf { it.glyph }
-            val small = if (lang == "ja") members.filter { it.glyph < largest * 0.55f } else emptyList()
+            // (예전에는 '가장 큰 글자의 55%보다 작은 줄'을 모두 후리가나로 보고 지워서, 큰 강조 글자 옆의 보통 대사가 사라졌습니다)
+            val small = members.filter { isFurigana(it, members) }
             val main = members - small.toSet()
             if (main.isEmpty()) return@mapNotNull null
             val vertical = lang == "ja" && main.count { it.vertical } * 2 > main.size
             val source = join(main, vertical)
             if (!isSource(source)) return@mapNotNull null
-            val furigana = join(small.filter { l -> l.text.all { it in '぀'..'ヿ' || it == 'ー' } }, vertical, " ")
+            val furigana = join(small, vertical, " ")
             val glyph = main.map { it.glyph }.sorted()[main.size / 2]
             // 후리가나까지 포함한 글자 영역 전체를 덮어야 원문이 삐져나오지 않습니다.
             val box = Rect(members[0].box)
@@ -68,6 +61,148 @@ class OcrScanner(private val lang: String) {
             box.intersect(0, 0, bitmap.width, bitmap.height)
             OcrItem(source, furigana, box, glyph, vertical, backgroundOf(bitmap, box))
         }.sortedWith(compareBy({ it.box.top / maxOf(120, it.glyph * 4) }, { -it.box.right })) // 위에서 아래, 같은 높이에선 오른쪽에서 왼쪽
+    }
+
+    private fun kanaOnly(s: String) = s.isNotEmpty() && s.all { it in '\u3040'..'\u30ff' || it == 'ー' }
+
+    /** 후리가나: 가나로만 된 작은 줄이, 더 큰 본문 줄 바로 옆(세로쓰기) 또는 바로 위(가로쓰기)에 본문 범위 안으로 붙어 있는 것 */
+    private fun isFurigana(t: OcrLine, all: List<OcrLine>): Boolean {
+        if (lang != "ja" || !kanaOnly(t.text)) return false
+        return all.any { b ->
+            if (b === t || t.glyph >= b.glyph * 0.65f) return@any false
+            if (b.vertical) {
+                val gap = maxOf(t.box.left - b.box.right, b.box.left - t.box.right)
+                val along = minOf(t.box.bottom, b.box.bottom) - maxOf(t.box.top, b.box.top)
+                gap <= b.glyph * 0.6f && along >= t.box.height() * 0.7f
+            } else {
+                val gap = maxOf(t.box.top - b.box.bottom, b.box.top - t.box.bottom)
+                val along = minOf(t.box.right, b.box.right) - maxOf(t.box.left, b.box.left)
+                gap <= b.glyph * 0.6f && along >= t.box.width() * 0.7f
+            }
+        }
+    }
+
+    /** 한 장의 그림을 배율 scale로 키워 읽고, 원래 좌표(세로로 dy만큼 내려간 위치)로 되돌립니다. */
+    private suspend fun recognize(src: Bitmap, scale: Float, dy: Int): List<OcrLine> {
+        val input = if (scale > 1.01f) Bitmap.createScaledBitmap(src, (src.width * scale).toInt(), (src.height * scale).toInt(), true) else src
+        try {
+            val result = recognizer.process(InputImage.fromBitmap(input, 0)).await()
+            val k = if (input === src) 1f else scale
+            return result.textBlocks.flatMap { it.lines }.mapNotNull { line ->
+                val b = line.boundingBox ?: return@mapNotNull null
+                if (line.text.isBlank()) return@mapNotNull null
+                OcrLine(Rect((b.left / k).toInt(), (b.top / k).toInt() + dy, (b.right / k).toInt(), (b.bottom / k).toInt() + dy), line.text)
+            }
+        } finally {
+            if (input !== src) input.recycle()
+        }
+    }
+
+    /** 화면을 위아래로 몇 조각 내되, 글자가 잘리지 않도록 칸 사이의 흰 여백(잉크가 가장 적은 가로줄)에서 자릅니다. */
+    private fun cutRows(region: Bitmap, n: Int): List<Int> {
+        val w = 135
+        val h = (region.height * w.toFloat() / region.width).toInt().coerceAtLeast(n * 3)
+        val thumb = Bitmap.createScaledBitmap(region, w, h, true)
+        val px = IntArray(w * h)
+        thumb.getPixels(px, 0, w, 0, 0, w, h)
+        thumb.recycle()
+        val ink = IntArray(h) { y ->
+            var c = 0
+            for (x in 0 until w) {
+                val p = px[y * w + x]
+                if ((Color.red(p) * 3 + Color.green(p) * 6 + Color.blue(p)) / 10 < 150) c++
+            }
+            c
+        }
+        val f = region.height.toFloat() / h
+        val cuts = mutableListOf(0)
+        for (i in 1 until n) {
+            val ideal = i * h / n
+            val window = h / (n * 3)
+            var best = ideal
+            var bestInk = Int.MAX_VALUE
+            for (y in (ideal - window).coerceAtLeast(1)..(ideal + window).coerceAtMost(h - 2)) {
+                val v = ink[y - 1] + ink[y] + ink[y + 1]
+                if (v < bestInk || (v == bestInk && kotlin.math.abs(y - ideal) < kotlin.math.abs(best - ideal))) { best = y; bestInk = v }
+            }
+            cuts.add((best * f).toInt())
+        }
+        cuts.add(region.height)
+        return cuts
+    }
+
+    private suspend fun readTiles(region: Bitmap): List<OcrLine> {
+        val n = when {
+            region.height > region.width * 2.6f -> 4
+            region.height > region.width * 1.4f -> 3
+            else -> 2
+        }
+        val cuts = cutRows(region, n)
+        val pad = region.width / 30 // 자른 자리 양쪽으로 조금 겹쳐 읽습니다
+        val out = mutableListOf<OcrLine>()
+        for (i in 0 until n) {
+            val top = (cuts[i] - pad).coerceAtLeast(0)
+            val bottom = (cuts[i + 1] + pad).coerceAtMost(region.height)
+            if (bottom - top < 16) continue
+            val tile = Bitmap.createBitmap(region, 0, top, region.width, bottom - top)
+            try {
+                out += recognize(tile, minOf(2f, 2200f / tile.width), top)
+            } finally {
+                tile.recycle()
+            }
+        }
+        return out
+    }
+
+    private fun area(r: Rect) = r.width().toLong() * r.height()
+    private fun overlap(a: Rect, b: Rect): Long {
+        val r = Rect(a)
+        return if (r.intersect(b)) area(r) else 0L
+    }
+
+    // 같은 줄(세로면 같은 열, 가로면 같은 행)에 놓인 두 조각인지
+    private fun collinear(a: OcrLine, b: OcrLine): Boolean {
+        val g = maxOf(a.glyph, b.glyph)
+        return if (a.vertical || b.vertical)
+            kotlin.math.abs(a.box.centerX() - b.box.centerX()) <= g * 0.5f && a.box.top < b.box.bottom && b.box.top < a.box.bottom
+        else
+            kotlin.math.abs(a.box.centerY() - b.box.centerY()) <= g * 0.5f && a.box.left < b.box.right && b.box.left < a.box.right
+    }
+
+    // 자른 자리에 걸쳐 두 조각으로 읽힌 줄을 하나로 잇습니다. 겹쳐 읽힌 글자는 한 번만 남깁니다.
+    private fun stitch(a: OcrLine, b: OcrLine): OcrLine {
+        val vertical = a.vertical || b.vertical
+        val (first, second) = if (vertical) (if (a.box.top <= b.box.top) a to b else b to a)
+            else (if (a.box.left <= b.box.left) a to b else b to a)
+        val overlapPx = if (vertical) first.box.bottom - second.box.top else first.box.right - second.box.left
+        val guess = (overlapPx / maxOf(1f, minOf(first.glyph, second.glyph).toFloat())).toInt().coerceIn(0, second.text.length)
+        val exact = (minOf(first.text.length, second.text.length) downTo 1).firstOrNull { first.text.endsWith(second.text.take(it)) }
+        val k = if (exact != null && exact >= guess - 1) exact else guess
+        return OcrLine(Rect(first.box).apply { union(second.box) }, first.text + second.text.drop(k))
+    }
+
+    /** 조각 읽기 결과를 기준으로, 겹쳐 두 번 읽힌 줄은 하나로, 잘린 줄은 이어 붙이고, 전체 읽기에서만 잡힌 큰 글자를 더합니다. */
+    private fun merge(tiles: List<OcrLine>, whole: List<OcrLine>): List<OcrLine> {
+        val kept = mutableListOf<OcrLine>()
+        for (l in tiles.sortedByDescending { it.text.length }) {
+            val i = kept.indexOfFirst { k -> overlap(k.box, l.box) > 0 }
+            if (i < 0) { kept += l; continue }
+            val k = kept[i]
+            val g = maxOf(k.glyph, l.glyph) / 2
+            val staggered = if (k.vertical || l.vertical)
+                (k.box.top < l.box.top - g && k.box.bottom < l.box.bottom - g) || (l.box.top < k.box.top - g && l.box.bottom < k.box.bottom - g)
+            else
+                (k.box.left < l.box.left - g && k.box.right < l.box.right - g) || (l.box.left < k.box.left - g && l.box.right < k.box.right - g)
+            when {
+                collinear(k, l) && staggered -> kept[i] = stitch(k, l)
+                overlap(k.box, l.box) * 10 >= minOf(area(k.box), area(l.box)) * 6 -> {} // 같은 줄을 두 번 읽음: 긴 쪽만 남김
+                else -> kept += l
+            }
+        }
+        for (w in whole) {
+            if (kept.none { k -> overlap(k.box, w.box) * 10 >= minOf(area(k.box), area(w.box)) * 3 }) kept += w
+        }
+        return kept
     }
 
     private fun group(lines: List<OcrLine>): List<List<OcrLine>> {
