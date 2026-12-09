@@ -332,6 +332,13 @@ class OverlayService : Service() {
         return Rect(0, top, shot.width, shot.height - bottom)
     }
 
+    /** 앱 자신이 화면에 띄운 것(떠 있는 버튼, 안내 칩)의 자리: 이 안의 글자는 만화가 아니므로 인식·번역하지 않습니다. */
+    private fun ownRects(): List<Rect> = listOfNotNull(buttonRect(), chip?.let { v ->
+        val p = IntArray(2)
+        v.getLocationOnScreen(p)
+        if (v.width > 0) Rect(p[0], p[1], p[0] + v.width, p[1] + v.height).apply { inset(-dp(6), -dp(6)) } else Rect(0, 0, 100000, dp(110))
+    })
+
     private fun buttonRect(): Rect? {
         val lp = button?.layoutParams as? WindowManager.LayoutParams ?: return null
         return Rect(lp.x, lp.y, lp.x + lp.width, lp.y + lp.height).apply { inset(-dp(8), -dp(8)) }
@@ -438,7 +445,10 @@ class OverlayService : Service() {
                     // 페이지가 넘어가 이 번역이 취소되면 글자 인식도 같이 멈추도록, 이 번역의 하위 작업으로 둡니다.
                     val ocrJob = async {
                         try {
-                            withContext(Dispatchers.Default) { scanner?.scan(shot, crop) }.also {
+                            val own = ownRects()
+                            withContext(Dispatchers.Default) { scanner?.scan(shot, crop) }
+                                ?.filter { o -> own.none { Rect.intersects(it, o.box) } }
+                                .also {
                                 liveItems = it
                                 ocrMs = SystemClock.elapsedRealtime() - started
                                 mlog("OCR ${it?.size ?: 0}개 ${ocrMs}ms")
@@ -472,7 +482,8 @@ class OverlayService : Service() {
                         // 모델이 알려 준 위치는 약간 어긋날 수 있어서, 기기가 찾은 글자 영역까지 넓혀 원문이 삐져나오지 않게 합니다.
                         val bubble = snap(raw, liveItems)
                         // 화면의 상당 부분을 덮는 비정상적으로 큰 상자는 그리지 않습니다.
-                        val tooBig = bubble.box.width().toLong() * bubble.box.height() > 0.12 * shot.width * shot.height
+                        val tooBig = bubble.box.width().toLong() * bubble.box.height() > 0.12 * shot.width * shot.height ||
+                            ownRects().any { heavyOverlap(it, bubble.box) } // 앱의 안내 칩·버튼 글자를 번역한 것
                         val dupAt = if (tooBig) -1 else duplicateOf(bubble)
                         if (tooBig) mlog("SKIP 너무 큼 '${bubble.text}' ${bubble.box.toShortString()}")
                         else if (dupAt >= 0) mlog("SKIP 중복 '${bubble.text}' ~ '${bubbleItems[dupAt].text}'")

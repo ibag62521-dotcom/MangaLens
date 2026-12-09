@@ -205,7 +205,8 @@ class MangaTranslator {
             order.filter { it.provider != "gemini" }.forEach { c -> for (k in 0 until keyCount(c.provider)) add(Slot(c, k)) }
         }
         // 빠진 글자 보충은 방금 성공한 모델·키부터 시도합니다. (이미 연결돼 있고 쓸 수 있다는 게 확인된 곳)
-        val ordered = if (hybridOnly) slots.sortedBy { if (it.id == lastSlot) 0 else 1 } else slots
+        // 방금 성공한 모델·키부터 씁니다. 매 페이지마다 혼잡한 상위 모델을 먼저 두드리느라 시간을 버리지 않게 합니다.
+        val ordered = slots.sortedBy { if (it.id == lastSlot) 0 else 1 }
         for (s in ordered) {
             val c = s.c
             if (!usable(c, s.k)) continue
@@ -258,7 +259,7 @@ class MangaTranslator {
                     return
                 }
                 trail.add("${tag(s)} 응답없음(${took()})")
-                blockedUntil[s.id] = SystemClock.elapsedRealtime() + 20_000L
+                blockedUntil[s.id] = SystemClock.elapsedRealtime() + 180_000L
                 netError = true
             }
         }
@@ -286,7 +287,8 @@ class MangaTranslator {
                 notices.add("$name 키 ${s.k + 1}번을 확인해 주세요 ($message)")
             }
             e.code == 400 || e.code == 403 || e.code == 404 || e.code == 422 -> missing.add(c.id) // 이 키로는 못 쓰는 모델
-            e.code in 500..599 -> blockedUntil[s.id] = SystemClock.elapsedRealtime() + 30_000L
+            // 서버 혼잡(503 등)은 보통 몇 분 이어지므로 3분 동안 이 모델을 건너뜁니다.
+            e.code in 500..599 -> blockedUntil[s.id] = SystemClock.elapsedRealtime() + 180_000L
             else -> blockedUntil[s.id] = SystemClock.elapsedRealtime() + 60_000L
         }
     }
@@ -476,7 +478,8 @@ class MangaTranslator {
                 http.requestMethod = "POST"
                 http.connectTimeout = 6000
                 // 응답이 없는 모델을 오래 기다리지 않고 다음 모델로 넘어갑니다. (이미 받은 말풍선은 유지)
-                http.readTimeout = if (tier == Tier.STRONG) 20000 else 12000
+                // 첫 응답까지 오래 걸리는 모델(서버 혼잡)은 기다리지 않고 다음 모델로 넘어갑니다. 실측에서 20초를 기다려도 응답이 없는 경우가 많았습니다.
+                http.readTimeout = 12000
                 http.doOutput = true
                 http.setRequestProperty("Content-Type", "application/json")
                 http.setRequestProperty("x-goog-api-key", apiKey)
