@@ -417,8 +417,9 @@ class MangaTranslator {
             val killer = launch(Dispatchers.Default) { try { awaitCancellation() } finally { runCatching { http.disconnect() } } }
             try {
                 http.requestMethod = "POST"
-                http.connectTimeout = 10000
-                http.readTimeout = 30000
+                http.connectTimeout = 6000
+                // 응답이 없는 모델을 오래 기다리지 않고 다음 모델로 넘어갑니다. (이미 받은 말풍선은 유지)
+                http.readTimeout = if (tier == Tier.STRONG) 20000 else 12000
                 http.doOutput = true
                 http.setRequestProperty("Content-Type", "application/json")
                 http.setRequestProperty("x-goog-api-key", apiKey)
@@ -587,8 +588,8 @@ class MangaTranslator {
         val killer = launch(Dispatchers.Default) { try { awaitCancellation() } finally { runCatching { http.disconnect() } } }
         try {
             http.requestMethod = "POST"
-            http.connectTimeout = 10000
-            http.readTimeout = 40000
+            http.connectTimeout = 6000
+            http.readTimeout = 25000
             http.doOutput = true
             http.setRequestProperty("Content-Type", "application/json")
             http.setRequestProperty("Authorization", "Bearer $apiKey")

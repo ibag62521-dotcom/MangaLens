@@ -45,6 +45,9 @@ private const val ROWS = 64
 class OverlayService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val handler = Handler(Looper.getMainLooper())
+    // 화면 복사는 UI 스레드를 쓰지 않고 따로 처리합니다.
+    private val captureThread = android.os.HandlerThread("capture").also { it.start() }
+    private val captureHandler = Handler(captureThread.looper)
     private lateinit var wm: WindowManager
     private var projection: MediaProjection? = null
     private var display: VirtualDisplay? = null
@@ -68,7 +71,7 @@ class OverlayService : Service() {
     private val bubbleViews = mutableListOf<View>()
     private val bubbleRects = mutableListOf<Rect>()
     private var reader: ImageReader? = null
-    private var frame: Bitmap? = null
+    @Volatile private var frame: Bitmap? = null
     private var loop: Job? = null
     @Volatile private var liveItems: List<OcrItem>? = null
     private var startedAt = 0L
@@ -217,11 +220,13 @@ class OverlayService : Service() {
         next.setOnImageAvailableListener({ r ->
             r.acquireLatestImage()?.use {
                 val plane = it.planes[0]
-                val padded = Bitmap.createBitmap(plane.rowStride / plane.pixelStride, h, Bitmap.Config.ARGB_8888)
+                val stride = plane.rowStride / plane.pixelStride
+                val padded = Bitmap.createBitmap(stride, h, Bitmap.Config.ARGB_8888)
                 padded.copyPixelsFromBuffer(plane.buffer)
-                frame = Bitmap.createBitmap(padded, 0, 0, w, h)
+                // 줄 끝에 여백이 없으면 복사 없이 그대로 씁니다.
+                frame = if (stride == w) padded else Bitmap.createBitmap(padded, 0, 0, w, h).also { padded.recycle() }
             }
-        }, handler)
+        }, captureHandler)
         vd.resize(w, h, resources.configuration.densityDpi)
         vd.surface = next.surface
         reader?.close()
@@ -287,7 +292,10 @@ class OverlayService : Service() {
             var stable = 0
             var nextRequest = 0L
             var staleCount = 0
+            var sigFrame: Bitmap? = null
+            var sigCache: IntArray? = null
             while (isActive) {
+              try {
                 delay(150)
                 // 시작 직후 첫 화면이 안 들어오는 경우를 대비합니다. 화면이 안 바뀌면 캡처가 멈춰 있을 수 있어서, 프레임이 없으면 캡처를 다시 연결합니다.
                 if (frame == null && SystemClock.elapsedRealtime() - frameCheckedAt > 1500) {
@@ -304,7 +312,9 @@ class OverlayService : Service() {
                     clearOverlay()
                 }
                 val shot = frame ?: continue
-                val now = signature(shot)
+                // 화면이 그대로면 같은 프레임이므로 다시 계산하지 않습니다. 계산은 UI 스레드 밖에서 합니다.
+                val now = if (shot === sigFrame && sigCache != null) sigCache!! else
+                    withContext(Dispatchers.Default) { signature(shot) }.also { sigFrame = shot; sigCache = it }
                 val moving = previous?.let { changed(it, now, shot.width, shot.height) } ?: true
                 previous = now
                 // 페이지가 넘어가면 대부분의 칸이 바뀝니다. 고해상도 로딩 같은 작은 변화는 같은 페이지로 봅니다.
@@ -338,17 +348,23 @@ class OverlayService : Service() {
                 try {
                   coroutineScope {
                     // 번역하는 동안 페이지가 넘어가면, 기다리지 않고 바로 이 번역을 멈추고 새 페이지로 넘어갑니다.
-                    val watcher = launch(Dispatchers.Default) {
+                    val watcher = launch {
+                        var checked: Bitmap? = null
                         while (true) {
                             delay(350)
                             val latest = frame ?: continue
-                            if (staleCount < 2 && changed(now, signature(latest), shot.width, shot.height, 0.15f)) throw Stale()
+                            if (latest === checked || latest === shot) continue
+                            checked = latest
+                            val sig = withContext(Dispatchers.Default) { signature(latest) }
+                            if (staleCount < 2 && changed(now, sig, shot.width, shot.height, 0.15f)) throw Stale()
                         }
                     }
                   try {
                   try {
                     val started = SystemClock.elapsedRealtime()
                     var count = 0
+                    var ocrMs = -1L
+                    var firstMs = -1L
                     val collected = mutableListOf<Bubble>()
 
                     // 2) 기기에서 글자를 찾습니다. 빠름·정확 모드는 글자 인식과 번역 요청을 동시에 시작해 시간을 줄입니다.
@@ -362,7 +378,7 @@ class OverlayService : Service() {
                     scope.launch { engine.warmUp() } // 서버 연결도 미리 열어 둡니다
                     val ocrJob = scope.async {
                         try {
-                            scanner?.scan(shot, crop).also { liveItems = it }
+                            withContext(Dispatchers.Default) { scanner?.scan(shot, crop) }.also { liveItems = it; ocrMs = SystemClock.elapsedRealtime() - started }
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
@@ -393,12 +409,8 @@ class OverlayService : Service() {
                         // 화면의 상당 부분을 덮는 비정상적으로 큰 상자는 그리지 않습니다.
                         if (bubble.box.width().toLong() * bubble.box.height() <= 0.12 * shot.width * shot.height) {
                             count++
+                            if (firstMs < 0) firstMs = SystemClock.elapsedRealtime() - started
                             collected.add(bubble)
-                            // 번역하는 사이 화면이 넘어갔다면 중단합니다.
-                            val latest = frame
-                            val checkNow = SystemClock.elapsedRealtime() - lastStaleCheck > 600
-                            if (checkNow) lastStaleCheck = SystemClock.elapsedRealtime()
-                            if (checkNow && staleCount < 2 && latest != null && changed(now, signature(latest), shot.width, shot.height, 0.15f)) throw Stale()
                             try {
                                 addBubble(bubble)
                             } catch (e: Exception) {
@@ -464,7 +476,8 @@ class OverlayService : Service() {
                         cache.addFirst(Cached(lang, now, collected.toList()))
                         while (cache.size > 6) cache.removeLast()
                     }
-                    toast("$label · ${if (scene.isEmpty()) "" else "$scene · "}말풍선 ${count}개 · ${(SystemClock.elapsedRealtime() - started) / 100 / 10.0}초")
+                    toast("$label · ${if (scene.isEmpty()) "" else "$scene · "}말풍선 ${count}개 · ${(SystemClock.elapsedRealtime() - started) / 100 / 10.0}초" +
+                        "\n글자 인식 ${if (ocrMs < 0) "-" else "${ocrMs / 100 / 10.0}초"} · 첫 말풍선 ${if (firstMs < 0) "-" else "${firstMs / 100 / 10.0}초"}")
                 } catch (e: Stale) {
                     staleCount++
                     if (staleCount >= 2) toast("화면이 계속 바뀌는 것으로 보여 변화 감지를 잠시 끕니다")
@@ -517,6 +530,14 @@ class OverlayService : Service() {
                     nextRequest = SystemClock.elapsedRealtime() + 300
                     button?.text = if (paused) "▶" else "Ⅱ"
                 }
+              } catch (e: CancellationException) {
+                throw e
+              } catch (e: Exception) {
+                // 예상 못 한 오류로 번역 루프가 조용히 멈추는 일이 없게 합니다.
+                toast("내부 오류: ${e.javaClass.simpleName} ${e.message}")
+                button?.text = if (paused) "▶" else "Ⅱ"
+                delay(1500)
+              }
             }
         }
     }
@@ -752,6 +773,7 @@ class OverlayService : Service() {
         chip = null
         scanner?.close()
         offline?.close()
+        captureThread.quitSafely()
         super.onDestroy()
     }
 }
