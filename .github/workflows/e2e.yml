@@ -16,7 +16,7 @@ concurrency:
 jobs:
   e2e:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 70
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -28,7 +28,16 @@ jobs:
         id: url
         run: |
           URL="${{ github.event.inputs.url }}"
-          if [ -z "$URL" ]; then
+          if [ "$URL" = "multi" ]; then
+            # 여러 사이트: 각 사이트 첫 화면에서 회차 주소 하나씩 찾습니다.
+            URL=""
+            for site in https://shonenjumpplus.com https://comic-days.com https://tonarinoyj.jp; do
+              u=$(curl -sL -A "Mozilla/5.0 (Linux; Android 13; Pixel 6) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36" "$site/" | grep -oE "$site/episode/[0-9]+" | head -1)
+              echo "$site -> $u"
+              [ -n "$u" ] && URL="$URL $u"
+            done
+            URL="https://pocket.shonenmagazine.com/title/01524/episode/334630$URL"
+          elif [ -z "$URL" ]; then
             curl -sL -A "Mozilla/5.0 (Linux; Android 13; Pixel 6) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36" https://pocket.shonenmagazine.com/ -o top.html
             grep -oE 'href="[^"]*episode[^"]*"' top.html | sort | uniq -c | sort -rn | head -20
             URL=$(grep -oE 'href="[^"]*episode/[^"]*"' top.html | head -1 | sed -E 's/^href="//; s/"$//')

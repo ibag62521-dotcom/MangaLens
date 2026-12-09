@@ -83,31 +83,36 @@ if [ -d e2e-pages ]; then
   done
 fi
 
-# 2) 실제 만화 사이트에서 확인합니다. (세로 읽기 모드로 바꿔 스크롤하며 넘깁니다)
-if [ -n "$URL" ]; then
+# 2) 실제 만화 사이트들에서 확인합니다.
+n=0
+for URL in $URL; do
+  n=$((n+1))
   adb shell am start -a android.intent.action.VIEW -d "$URL" com.android.chrome
   sleep 20
   dismiss
-  sleep 10
-  dismiss
-  cp /tmp/ui.xml $OUT/ui-site.xml 2>/dev/null
-  shot site-0-loaded
-  tap_text "タテ読み" || adb shell input tap 830 1770
   sleep 8
-  shot site-1-vertical
-  start_app
-  sleep 70
   dismiss
-  shot site-p1-b-translated
+  shot "site${n}-0-loaded"
+  case "$URL" in
+    *pocket.shonenmagazine*) tap_text "タテ読み" || adb shell input tap 830 1770; sleep 6 ;;
+  esac
+  start_app
+  sleep 60
+  dismiss
+  shot "site${n}-p1-translated"
   for i in $(seq 2 $PAGES); do
-    adb shell input swipe 540 1700 540 700 600
+    case "$URL" in
+      *pocket.shonenmagazine*) adb shell input swipe 540 1700 540 700 600 ;;
+      *) adb shell input tap 80 1300 ;;   # 오른쪽→왼쪽으로 읽는 만화 뷰어: 왼쪽을 누르면 다음 페이지
+    esac
     sleep 8
-    shot "site-p${i}-a-original"
-    sleep 70
+    shot "site${n}-p${i}-a-original"
+    sleep 55
     dismiss
-    shot "site-p${i}-b-translated"
+    shot "site${n}-p${i}-b-translated"
   done
-fi
+done
+
 # 3) 버튼 메뉴와 다시 번역(같은 번역은 그대로 두기)을 눌러서 확인합니다.
 if [ $started = 1 ]; then
   BX=105; BY=598

@@ -319,9 +319,17 @@ class OverlayService : Service() {
     }
 
     // 상태 표시줄, 떠 있는 버튼, 번역 말풍선이 있는 칸은 비교에서 뺍니다.
-    private fun changed(a: IntArray, b: IntArray, width: Int, height: Int, ratio: Float = 0.02f): Boolean {
-        val ignored = bubbleRects + listOfNotNull(buttonRect(), menuRect()) +
-            (if (chip != null) listOf(Rect(0, 0, 100000, dp(90))) else emptyList())
+    private fun changed(a: IntArray, b: IntArray, width: Int, height: Int, ratio: Float = 0.02f): Boolean =
+        changeRatio(a, b, width, height) > ratio
+
+    /** 바뀐 칸의 비율. 앱이 띄운 것(말풍선·버튼·메뉴·안내 칩)은 물론, 그 바로 옆 칸도 뺍니다.
+     *  (화면을 줄여 비교하면 말풍선의 흰색이 옆 칸까지 번져, 말풍선이 많을 때 '페이지가 넘어갔다'고 오판해 번역을 지우곤 했습니다) */
+    private fun changeRatio(a: IntArray, b: IntArray, width: Int, height: Int): Float {
+        val mx = width / COLS * 2
+        val my = height / ROWS * 2
+        val ignored = (bubbleRects + listOfNotNull(buttonRect(), menuRect()) +
+            (if (chip != null) listOf(Rect(0, 0, 100000, dp(110))) else emptyList()))
+            .map { Rect(it).apply { inset(-mx, -my) } }
         var total = 0
         var different = 0
         for (row in 2 until ROWS) for (col in 0 until COLS) {
@@ -330,7 +338,7 @@ class OverlayService : Service() {
             total++
             if (abs(a[row * COLS + col] - b[row * COLS + col]) > 24) different++
         }
-        return total > 0 && different > total * ratio
+        return if (total == 0) 0f else different.toFloat() / total
     }
 
     // 시스템 상태 표시줄과 내비게이션 바는 번역할 게 없으니 잘라서 보냅니다.
@@ -493,10 +501,13 @@ class OverlayService : Service() {
                 val moving = previous?.let { changed(it, now, shot.width, shot.height) } ?: true
                 previous = now
                 // 페이지가 넘어가면 대부분의 칸이 바뀝니다. 고해상도 로딩 같은 작은 변화는 같은 페이지로 봅니다.
-                val fresh = done?.let { changed(it, now, shot.width, shot.height, 0.15f) } ?: true
+                // 페이지를 넘기면 보통 절반 넘는 칸이 바뀝니다. 광고·로딩·안내 칩 같은 작은 변화로 번역을 지우지 않도록 25%를 기준으로 합니다.
+                val ratio = done?.let { changeRatio(it, now, shot.width, shot.height) }
+                val fresh = ratio == null || ratio > 0.25f
                 if (!fresh) done = now
                 // 화면이 넘어가면 이전 번역을 바로 지웁니다.
                 if (fresh && bubbleViews.isNotEmpty() && oldBubbles.isEmpty()) {
+                    mlog("CLEAR 화면 바뀜 ${"%.2f".format(ratio ?: 1f)} 말풍선 ${bubbleViews.size}개")
                     clearOverlay()
                     done = null
                     stable = 0
@@ -531,7 +542,8 @@ class OverlayService : Service() {
                             if (latest === checked || latest === shot) continue
                             checked = latest
                             val sig = withContext(Dispatchers.Default) { signature(latest) }
-                            if (staleCount < 2 && changed(now, sig, shot.width, shot.height, 0.15f)) throw Stale()
+                            val r = changeRatio(now, sig, shot.width, shot.height)
+                            if (staleCount < 2 && r > 0.25f) { mlog("STALE 번역 중 화면 바뀜 ${"%.2f".format(r)}"); throw Stale() }
                         }
                     }
                   try {
@@ -552,34 +564,47 @@ class OverlayService : Service() {
                     scope.launch { engine.preEncode(shot, crop) } // 글자 인식과 동시에 이미지를 미리 압축
                     scope.launch { engine.warmUp() } // 서버 연결도 미리 열어 둡니다
                     // 페이지가 넘어가 이 번역이 취소되면 글자 인식도 같이 멈추도록, 이 번역의 하위 작업으로 둡니다.
+                    // 글자 인식을 두 번에 나눕니다: ① 화면 전체를 빠르게 한 번 읽어 바로 번역 요청을 시작하고,
+                    // ② 작은 글씨까지 확대해 읽는 정밀 인식은 그동안 뒤에서 돌려, 말풍선 위치 맞추기와 빠진 글자 보충에 씁니다.
+                    val own = ownRects()
+                    suspend fun read(quick: Boolean): List<OcrItem>? = try {
+                        withContext(Dispatchers.Default) { scanner?.scan(shot, crop, quick) }
+                            ?.filter { o -> own.none { Rect.intersects(it, o.box) } }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        toast("글자 인식 실패: ${e.javaClass.simpleName} ${e.message}")
+                        null
+                    }
                     val ocrJob = async {
-                        try {
-                            val own = ownRects()
-                            withContext(Dispatchers.Default) { scanner?.scan(shot, crop) }
-                                ?.filter { o -> own.none { Rect.intersects(it, o.box) } }
-                                .also {
-                                liveItems = it
-                                ocrMs = SystemClock.elapsedRealtime() - started
-                                mlog("OCR ${it?.size ?: 0}개 ${ocrMs}ms")
-                                it?.forEachIndexed { i, o -> mlog("OCR#${i + 1} '${o.source}' [${o.furigana}] ${o.box.toShortString()} g=${o.glyph} v=${o.vertical}") }
-                            }
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            toast("글자 인식 실패: ${e.javaClass.simpleName} ${e.message}")
-                            null
+                        read(true).also {
+                            if (liveItems == null) liveItems = it
+                            ocrMs = SystemClock.elapsedRealtime() - started
+                            mlog("OCR(빠른) ${it?.size ?: 0}개 ${ocrMs}ms")
+                            it?.forEachIndexed { i, o -> mlog("OCR#${i + 1} '${o.source}' [${o.furigana}] ${o.box.toShortString()} g=${o.glyph} v=${o.vertical}") }
+                        }
+                    }
+                    val fullJob = async {
+                        ocrJob.join() // 같은 인식기를 쓰므로 빠른 인식이 끝난 뒤 시작합니다
+                        read(false).also {
+                            if (it != null) liveItems = it
+                            mlog("OCR(정밀) ${it?.size ?: 0}개 ${SystemClock.elapsedRealtime() - started}ms")
+                            it?.forEachIndexed { i, o -> mlog("OCR+#${i + 1} '${o.source}' [${o.furigana}] ${o.box.toShortString()} g=${o.glyph}") }
                         }
                     }
                     var items: List<OcrItem>? = null
                     if (!parallel) {
                         items = ocrJob.await()
+                        // 빠른 인식에서 글자가 없으면 정밀 인식 결과까지 보고 판단합니다. (작은 글씨만 있는 장면)
+                        if (items != null && items.isEmpty()) items = fullJob.await()
                         if (items != null && items.isEmpty() && !forced) {
                             done = now
                             toast("글자를 찾지 못해 건너뛰었어요 · 요청 없음\n(버튼을 길게 누르면 강제로 번역해요)")
                             return@coroutineScope
                         }
                     }
-                    val itemsOf: suspend () -> List<OcrItem> = { ocrJob.await().orEmpty() }
+                    // 그림을 보지 못하는 번역(다른 서비스·오프라인)은 글자 인식 결과가 전부라서 정밀 인식 결과를 씁니다.
+                    val itemsOf: suspend () -> List<OcrItem> = { (fullJob.await() ?: ocrJob.await()).orEmpty() }
                     val tier = when (mode) {
                         "fast" -> Tier.LIGHT
                         "quality" -> Tier.STRONG
@@ -636,14 +661,14 @@ class OverlayService : Service() {
                     if (useOffline) {
                         if (local == null) throw ApiException(404, "오프라인 모델이 없어요. 앱에서 먼저 받아 주세요")
                         label = "오프라인(Gemma 4)"
-                        local.translate(ocrJob.await().orEmpty(), sink)
+                        local.translate(itemsOf(), sink)
                     } else {
                         try {
                             engine.translate(shot, crop, itemsOf, tier, sink, hints = items)
                             label = engine.lastModel
                             trail = engine.lastTrail
                         } catch (e: ApiException) {
-                            val fallback = if (parallel) ocrJob.await() else items
+                            val fallback = itemsOf()
                             if ((e.code == 429 || e.code == 401 || e.code == 599) && local != null && !fallback.isNullOrEmpty()) {
                                 toast(if (e.code == 599) "인터넷이 불안정해서 오프라인 번역으로 바꿉니다" else "무료 한도를 다 써서 오프라인 번역으로 바꿉니다")
                                 clearOverlay()
@@ -656,7 +681,8 @@ class OverlayService : Service() {
                     }
                     // 4) 모델이 빠뜨린 글자가 없는지 기기가 찾은 글자와 대조해, 빠진 곳만 다시 번역합니다.
                     if (parallel) items = ocrJob.await()
-                    val ready = items
+                    // 빠진 글자 찾기와 상자 넓히기는 작은 글씨까지 읽은 정밀 인식 결과로 합니다.
+                    val ready = if (items != null || parallel) (fullJob.await() ?: items) else items
                     // 4-1) 말풍선 바로 옆에 붙은 글자 줄(예: 위쪽의 全部)이 번역 상자 밖에 살짝 걸쳐 원문이 보이면, 상자를 그 줄까지 넓힙니다.
                     if (ready != null && label != "오프라인(Gemma 4)") for (item in ready) {
                         val cx = item.box.centerX()

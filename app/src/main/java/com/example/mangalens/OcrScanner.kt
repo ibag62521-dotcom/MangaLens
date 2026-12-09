@@ -30,11 +30,12 @@ class OcrScanner(private val lang: String) {
         if (lang == "ja") TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
         else TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
 
-    suspend fun scan(bitmap: Bitmap, crop: Rect): List<OcrItem> {
+    /** quick = 화면 전체만 한 번 빠르게 읽기(번역 요청을 일찍 시작하려고). 아니면 조각 확대 읽기까지 모두 합니다. */
+    suspend fun scan(bitmap: Bitmap, crop: Rect, quick: Boolean = false): List<OcrItem> {
         val region = Bitmap.createBitmap(bitmap, crop.left, crop.top, crop.width(), crop.height())
         val raw = try {
             // 작은 글자(후리가나·작은 대사·그림 속 글씨): 화면을 칸 사이 흰 여백에서 위아래로 나눠 2배로 키워 읽습니다.
-            val small = readTiles(region)
+            val small = if (quick) emptyList() else readTiles(region)
             // 큰 글자(강조 대사·제목): 화면 전체를 원래 크기로 한 번 더 읽습니다. 크게 키운 조각에서는 놓치기 쉬운 큰 글씨를 잡습니다.
             val large = recognize(region, 1f, 0)
             // 아주 큰 글씨(제목, 「それで十分」 같은 강조 대사, 손글씨 외침)는 글자 인식기가 오히려 못 찾습니다.
