@@ -244,8 +244,9 @@ class OverlayService : Service() {
         button = null
         display?.release()
         display = null
-        reader?.close()
+        val old = reader
         reader = null
+        captureHandler.post { runCatching { old?.close() } }
         frame = null
         projection?.let { p ->
             callback?.let { p.unregisterCallback(it) } // 직접 멈출 때는 서비스가 같이 꺼지지 않게 합니다.
@@ -263,20 +264,27 @@ class OverlayService : Service() {
         val h = bounds.height()
         val next = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
         next.setOnImageAvailableListener({ r ->
-            r.acquireLatestImage()?.use {
-                val plane = it.planes[0]
-                val stride = plane.rowStride / plane.pixelStride
-                val padded = Bitmap.createBitmap(stride, h, Bitmap.Config.ARGB_8888)
-                padded.copyPixelsFromBuffer(plane.buffer)
-                // 줄 끝에 여백이 없으면 복사 없이 그대로 씁니다.
-                frame = if (stride == w) padded else Bitmap.createBitmap(padded, 0, 0, w, h).also { padded.recycle() }
+            // 캡처를 다시 연결하는 순간 이전 화면이 닫힐 수 있습니다. 그때는 그 화면만 건너뜁니다. (예전에는 여기서 앱이 꺼졌습니다)
+            try {
+                r.acquireLatestImage()?.use {
+                    val plane = it.planes[0]
+                    val stride = plane.rowStride / plane.pixelStride
+                    val padded = Bitmap.createBitmap(stride, h, Bitmap.Config.ARGB_8888)
+                    padded.copyPixelsFromBuffer(plane.buffer)
+                    // 줄 끝에 여백이 없으면 복사 없이 그대로 씁니다.
+                    frame = if (stride == w) padded else Bitmap.createBitmap(padded, 0, 0, w, h).also { padded.recycle() }
+                }
+            } catch (e: IllegalStateException) {
+                mlog("닫힌 화면 건너뜀: ${e.message}")
             }
         }, captureHandler)
+        frame = null
         vd.resize(w, h, resources.configuration.densityDpi)
         vd.surface = next.surface
-        reader?.close()
+        // 이전 캡처는 화면 복사 스레드에서 닫아, 복사 중인 화면과 부딪히지 않게 합니다.
+        val old = reader
         reader = next
-        frame = null
+        captureHandler.post { runCatching { old?.close() } }
     }
 
     // 화면을 반씩 줄여 가며 평균을 내서 작은 흑백 격자로 만듭니다. (일부 픽셀만 뽑으면 글자 때문에 흔들려요)
@@ -427,7 +435,8 @@ class OverlayService : Service() {
                     liveItems = null
                     scope.launch { engine.preEncode(shot, crop) } // 글자 인식과 동시에 이미지를 미리 압축
                     scope.launch { engine.warmUp() } // 서버 연결도 미리 열어 둡니다
-                    val ocrJob = scope.async {
+                    // 페이지가 넘어가 이 번역이 취소되면 글자 인식도 같이 멈추도록, 이 번역의 하위 작업으로 둡니다.
+                    val ocrJob = async {
                         try {
                             withContext(Dispatchers.Default) { scanner?.scan(shot, crop) }.also {
                                 liveItems = it
