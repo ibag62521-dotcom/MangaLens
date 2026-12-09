@@ -389,6 +389,11 @@ class MangaTranslator {
               Write names the way official Korean releases do and keep them identical on every page.
             - Accuracy first: translate exactly what is written. Do not add, drop or soften anything. Keep negations, questions,
               tense and who-does-what-to-whom correct; when the subject is omitted, infer it from the surrounding bubbles and the picture.
+            - Translate EVERY content word: verbs (謝る, 行く…), objects and adverbs must all appear in Korean. Dropping a verb is an error.
+            - Double negatives keep their meaning: 〜ないやつじゃない = "〜 안 할 사람이 아니다" (= they WOULD do it).
+              e.g. あそこで謝りに行かないやつじゃないもの => "거기서 사과하러 안 갈 애가 아니잖아" (NOT "저기에 가지 않는걸").
+            - When one sentence runs across bubbles (だってあんたは / あそこで…じゃないもの), translate it as ONE Korean sentence
+              split across the bubbles in order: "왜냐면 넌" / "거기서 사과하러 안 갈 애가 아니니까".
             - Honorifics: さん → ~씨, くん → ~군, ちゃん → ~짱/~양 style as official Korean releases do, 先輩 → 선배, 先生 → 선생님. Keep each character's
               names, nicknames and ways of addressing others consistent.
             - Idioms, set phrases and wordplay: use the natural Korean equivalent instead of a literal translation.
@@ -495,6 +500,8 @@ class MangaTranslator {
     private fun parseMany(raw: String, bitmap: Bitmap, crop: Rect): List<Bubble> {
         val item = runCatching { JSONObject(raw) }.getOrNull() ?: return emptyList()
         val ko = item.optString("t").ifEmpty { item.optString("ko") }.trim()
+        // 원문에 비해 번역이 지나치게 짧으면 내용을 빠뜨린 오역일 가능성이 높아 버립니다. (보충 번역이 다시 합니다)
+        if (tooShort(item.optString("s"), ko)) return emptyList()
         val ids = item.optJSONArray("i")
         val known = hints
         if (ko.isNotEmpty() && ids != null && known != null) {
@@ -523,6 +530,14 @@ class MangaTranslator {
             }
         }
         return listOfNotNull(parse(raw, bitmap, crop))
+    }
+
+    /** 일본어 원문 대비 한국어 번역이 45%도 안 되면 내용이 빠졌다고 봅니다. (한국어는 보통 원문과 길이가 비슷하거나 더 깁니다) */
+    private fun tooShort(src: String, ko: String): Boolean {
+        if (lang != "ja") return false
+        val s = src.count { it.isLetterOrDigit() }
+        val k = ko.count { it.isLetterOrDigit() }
+        return s >= 8 && k < s * 0.45
     }
 
     private fun charScore(item: OcrItem, s: String): Double {
@@ -672,7 +687,7 @@ class MangaTranslator {
                     val item = items.getOrNull(o.optInt("i", 0) - 1)
                     // 번호가 없거나 겹치면, 번역에 일본어가 남아 있으면 건너뜁니다. (원문이 그대로 보이는 편이 오번역보다 낫습니다)
                     if (text.isEmpty() || item == null || !shown.add(o.optInt("i")) ||
-                        (lang == "ja" && hasSourceScript(text))) continue
+                        (lang == "ja" && hasSourceScript(text)) || tooShort(o.optString("s").ifBlank { item.source }, text)) continue
                     remember(text)
                     withContext(Dispatchers.Main) {
                         onBubble(Bubble(item.box, text, item.glyph, item.vertical, item.background))

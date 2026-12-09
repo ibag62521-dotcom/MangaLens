@@ -525,7 +525,7 @@ class OverlayService : Service() {
                                 } else if (dup < 0) sink(b)
                             }
                             try {
-                                engine.translate(shot, crop, { missing }, tier, extra, hybridOnly = true, maxTries = 3, hints = missing)
+                                engine.translate(shot, crop, { missing }, Tier.STRONG, extra, hybridOnly = true, maxTries = 3, hints = missing)
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (e: Stale) {
@@ -618,11 +618,14 @@ class OverlayService : Service() {
         val near = items.filter { area.contains(it.box.centerX(), it.box.centerY()) }
         if (near.isEmpty()) return b
         // 이웃한 다른 말풍선의 글자까지 합쳐져 상자가 커지지 않게, 모델이 가리킨 곳과 가장 많이 겹치는 한 덩어리만 씁니다.
-        val inside = OcrScanner.clusters(near).maxBy { c ->
-            val u = Rect(c[0].box)
-            c.forEach { u.union(it.box) }
+        val groups = OcrScanner.clusters(near)
+        fun unionOf(c: List<OcrItem>) = Rect(c[0].box).also { u -> c.forEach { u.union(it.box) } }
+        val best = groups.maxBy { c ->
+            val u = unionOf(c)
             if (u.intersect(b.box)) u.width().toLong() * u.height() else 0L
         }
+        // 후리가나 때문에 줄 사이가 벌어져 한 말풍선이 여러 덩어리로 나뉜 경우, 모델 상자 안에 중심이 있는 덩어리는 모두 함께 덮습니다.
+        val inside = groups.filter { c -> c === best || unionOf(c).let { b.box.contains(it.centerX(), it.centerY()) } }.flatten()
         // 원문 글자가 있는 자리만 정확히 덮습니다. 모델이 준 위치가 훨씬 넓으면 그림을 가리지 않게 글자 영역을 씁니다.
         val union = Rect(inside[0].box)
         inside.forEach { union.union(it.box) }

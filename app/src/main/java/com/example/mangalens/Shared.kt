@@ -63,6 +63,9 @@ fun translationPrompt(
         "(e.g. 薫子 [かおるこ] => 카오루코, NOT 카오코; 昴 [すばる] => 스바루). Write personal names the way official Korean releases do.\n\n" +
         "Rules:\n" +
         "- Translate the meaning and feeling, not word by word, in natural colloquial Korean. Keep 반말/존댓말 consistent per speaker.\n" +
+        "- Translate EVERY content word (verbs, objects, adverbs); dropping a verb is an error. Double negatives keep their meaning: " +
+        "〜ないやつじゃない = \"〜 안 할 사람이 아니다\" (e.g. あそこで謝りに行かないやつじゃないもの => \"거기서 사과하러 안 갈 애가 아니잖아\").\n" +
+        "- A sentence running across several lines must read as one Korean sentence split across them in order.\n" +
         "- Correct Korean word spacing (띄어쓰기). Keep \"…\", \"!\" and \"?\". Short enough for a speech bubble. No notes.\n" +
         "- Output ONLY a JSON array of exactly ${items.size} Korean strings in the same order.\n\n" +
         "Examples: まさかもう… => \"설마 벌써…\" / 早く着きすぎたな… => \"너무 일찍 왔네…\" / えっ… => \"어…?\"\n\n" +
