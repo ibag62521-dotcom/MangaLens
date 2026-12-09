@@ -17,7 +17,12 @@ tap_text() {
   adb shell input tap $(( (n[0]+n[2])/2 )) $(( (n[1]+n[3])/2 ))
   echo "tapped $1"
 }
-dismiss() { for t in "No thanks" "No, thanks" "Accept &amp; continue" "同意する" "閉じる" "OK" "Got it"; do tap_text "$t" && sleep 2; done; }
+dismiss() {
+  adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1; adb pull /sdcard/ui.xml /tmp/ui.xml >/dev/null 2>&1
+  for t in "Wait" "No thanks" "すべてのCookieを受け入れる" "同意する" "閉じる" "Got it"; do
+    grep -q "text=\"$t\"" /tmp/ui.xml 2>/dev/null && tap_text "$t" && sleep 2
+  done
+}
 
 adb wait-for-device
 adb shell 'while [ "$(getprop sys.boot_completed)" != "1" ]; do sleep 2; done'
@@ -44,12 +49,15 @@ adb shell rm /data/local/tmp/settings.xml
 adb shell pm list packages > $OUT/packages.txt
 adb shell 'echo "_ --disable-fre --no-default-browser-check --no-first-run" > /data/local/tmp/chrome-command-line'
 adb shell am set-debug-app --persistent com.android.chrome
+# Chrome이 알림 권한 안내 창을 띄우지 않도록 미리 허용합니다.
+adb shell pm grant com.android.chrome android.permission.POST_NOTIFICATIONS
 adb shell am start -a android.intent.action.VIEW -d "$URL" com.android.chrome
 sleep 20
 dismiss
 sleep 10
 dismiss
 shot 00-site
+cp /tmp/ui.xml $OUT/ui-site.xml 2>/dev/null
 
 adb logcat -c
 adb shell am start -n $PKG/.MainActivity --ez autostart true
@@ -58,6 +66,7 @@ dismiss
 shot 02-started
 adb shell dumpsys activity services $PKG | head -20 > $OUT/service.txt
 sleep 50
+dismiss
 shot 03-page1-translated
 for i in $(seq 2 $PAGES); do
   # 일본 만화는 왼쪽을 누르면 다음 페이지입니다.
@@ -65,6 +74,7 @@ for i in $(seq 2 $PAGES); do
   sleep 3
   shot "p${i}-a-original"
   sleep 55
+  dismiss
   shot "p${i}-b-translated"
 done
 adb logcat -d -v time -s MangaLens:I AndroidRuntime:E > $OUT/log.txt

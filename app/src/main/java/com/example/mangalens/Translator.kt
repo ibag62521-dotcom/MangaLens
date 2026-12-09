@@ -227,16 +227,20 @@ class MangaTranslator {
                 lastSlot = s.id
                 trail.add("${tag(s)} ✓")
                 lastTrail = trail.joinToString(" → ")
+                mlog("시도: $lastTrail")
                 return
             } catch (e: ApiException) {
+                mlog("실패 ${tag(s)} ${e.code} ${e.message}")
                 trail.add("${tag(s)} ${when (e.code) { 429 -> "한도"; 503, 500, 502, 504 -> "서버혼잡"; 404 -> "없음"; else -> "${e.code}" }}(${took()})")
                 classify(s, e)
             } catch (e: EmptyResult) {
+                mlog("빈결과 ${tag(s)} ${e.message}")
                 trail.add("${tag(s)} 빈결과(${took()})")
                 blockedUntil[s.id] = SystemClock.elapsedRealtime() + 60_000L
                 empty = e
             } catch (e: java.io.IOException) {
                 currentCoroutineContext().ensureActive() // 페이지가 넘어가 취소된 경우는 오류가 아닙니다
+                mlog("네트워크 ${tag(s)} ${e.javaClass.simpleName} ${e.message}")
                 // 응답이 늦거나 인터넷이 끊긴 경우: 이미 일부를 보여줬다면 거기까지로 하고, 아니면 다음 모델·키로 넘어갑니다.
                 if (emittedAny) {
                     lastModel = "${PROVIDER_NAMES[c.provider]} ${c.model.substringAfterLast('/')}"
