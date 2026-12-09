@@ -46,34 +46,31 @@ private val CANDIDATES = listOf(
     Candidate("groq", "qwen/qwen3.8-27b"),
     Candidate("groq", "meta-llama/llama-4-scout-17b-16e-instruct"),
     Candidate("mistral", "mistral-small-latest"),
-    Candidate("github", "openai/gpt-4o-mini"),
-    Candidate("github", "openai/gpt-4o"),
     Candidate("openrouter", "openrouter/free"),
     Candidate("openrouter", "qwen/qwen2.5-vl-72b-instruct:free")
 )
 
 private val LIGHT_ORDER = listOf(
     "gemini:gemini-3.5-flash-lite", "gemini:gemini-3.1-flash-lite", "gemini:gemini-3.6-flash", "gemini:gemini-3.8-flash",
-    "gemini:gemini-3-flash-preview", "github:openai/gpt-4o", "groq:qwen/qwen3.8-27b", "mistral:mistral-small-latest",
-    "github:openai/gpt-4o-mini", "groq:meta-llama/llama-4-scout-17b-16e-instruct",
+    "gemini:gemini-3-flash-preview", "groq:qwen/qwen3.8-27b", "mistral:mistral-small-latest",
+    "groq:meta-llama/llama-4-scout-17b-16e-instruct",
     "openrouter:qwen/qwen2.5-vl-72b-instruct:free", "openrouter:openrouter/free"
 )
 private val STRONG_ORDER = listOf(
-    "gemini:gemini-3.8-flash", "gemini:gemini-3.6-flash", "github:openai/gpt-4o", "groq:qwen/qwen3.8-27b",
+    "gemini:gemini-3.8-flash", "gemini:gemini-3.6-flash", "groq:qwen/qwen3.8-27b",
     "mistral:mistral-small-latest", "gemini:gemini-3-flash-preview", "gemini:gemini-3.5-flash-lite",
-    "gemini:gemini-3.1-flash-lite", "github:openai/gpt-4o-mini", "groq:meta-llama/llama-4-scout-17b-16e-instruct",
+    "gemini:gemini-3.1-flash-lite", "groq:meta-llama/llama-4-scout-17b-16e-instruct",
     "openrouter:qwen/qwen2.5-vl-72b-instruct:free", "openrouter:openrouter/free"
 )
 
 private val PROVIDER_NAMES = mapOf(
-    "gemini" to "Gemini", "groq" to "Groq", "mistral" to "Mistral", "github" to "GitHub Models", "openrouter" to "OpenRouter"
+    "gemini" to "Gemini", "groq" to "Groq", "mistral" to "Mistral", "openrouter" to "OpenRouter"
 )
 
 private fun endpoint(provider: String) = when (provider) {
     "groq" -> "https://api.groq.com/openai/v1/chat/completions"
     "mistral" -> "https://api.mistral.ai/v1/chat/completions"
     "openrouter" -> "https://openrouter.ai/api/v1/chat/completions"
-    "github" -> "https://models.github.ai/inference/chat/completions"
     else -> ""
 }
 
@@ -110,7 +107,7 @@ class ObjectExtractor {
 
 /**
  * 온라인 번역. Gemini는 그림을 보고 말풍선 위치까지 직접 찾고,
- * 그 밖의 서비스(Groq·Mistral·GitHub·OpenRouter)는 기기에서 찾은 위치(OCR)에 번역만 받아 옵니다.
+ * 그 밖의 서비스(Groq·Mistral·OpenRouter)는 기기에서 찾은 위치(OCR)에 번역만 받아 옵니다.
  * 한도가 차거나 쓸 수 없는 모델은 알아서 건너뛰고 다음 모델로 넘어갑니다.
  */
 class MangaTranslator {
@@ -172,7 +169,21 @@ class MangaTranslator {
     fun nextAvailable(): Long =
         allSlots().minOfOrNull { blockedUntil[it.id] ?: 0L } ?: Long.MAX_VALUE
 
+    /** 자동 점검(에뮬레이터) 전용: 번역 서버 없이 글자 인식·배치·표시 과정만 확인합니다. 앱 화면에서는 켤 수 없습니다. */
+    var mock = false
+
     suspend fun translate(bitmap: Bitmap, crop: Rect, itemsOf: suspend () -> List<OcrItem>, tier: Tier, onBubble: suspend (Bubble) -> Unit, hybridOnly: Boolean = false, maxTries: Int = 99, hints: List<OcrItem>? = null) {
+        if (mock) {
+            val syll = "가나다라마바사아자차카타파하"
+            itemsOf().forEachIndexed { i, it ->
+                val n = (it.source.count { c -> c.isLetterOrDigit() } * 0.9).toInt().coerceAtLeast(2)
+                val text = "${i + 1}번 " + (0 until n).map { k -> syll[(i + k) % syll.length] }.joinToString("")
+                withContext(Dispatchers.Main) { onBubble(Bubble(it.box, text, it.glyph, it.vertical, it.background)) }
+            }
+            lastModel = "점검용"
+            lastTrail = ""
+            return
+        }
         this.hints = hints?.takeIf { it.isNotEmpty() }
         this.onlyHints = hybridOnly
         this.tier = tier

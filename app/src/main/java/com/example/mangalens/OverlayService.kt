@@ -188,7 +188,6 @@ class OverlayService : Service() {
             "gemini" to list("key"),
             "groq" to list("key_groq"),
             "mistral" to list("key_mistral"),
-            "github" to list("key_github"),
             "openrouter" to list("key_openrouter")
         )
         (cloud ?: MangaTranslator().also { m ->
@@ -196,7 +195,7 @@ class OverlayService : Service() {
             // 하루 안에 확인한 '쓸 수 없는 모델' 목록은 다시 시도하지 않습니다.
             val state = getSharedPreferences("models", MODE_PRIVATE)
             if (System.currentTimeMillis() - state.getLong("at", 0L) < 24 * 3600_000L) m.loadState(state.getString("state", "").orEmpty())
-        }).update(lang, keys, glossary)
+        }).apply { mock = prefs.getString("e2e_mock", "") == "1" }.update(lang, keys, glossary)
         if (scanner == null || scannerLang != lang) {
             scanner?.close()
             scanner = OcrScanner(lang).also { sc -> scope.launch(Dispatchers.Default) { sc.warmUp() } }

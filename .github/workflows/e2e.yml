@@ -4,10 +4,11 @@ on:
     inputs:
       url: { description: "만화 페이지 주소 (비우면 사이트 첫 화면에서 무료 화를 찾음)", required: false, default: "" }
       mode: { description: "번역 모드", required: false, default: "auto" }
-      pages: { description: "넘겨 볼 페이지 수", required: false, default: "4" }
+      pages: { description: "넘겨 볼 페이지 수", required: false, default: "3" }
+      mock: { description: "번역 서버 없이 인식·배치만 점검 (1/0)", required: false, default: "1" }
+      assets_key: { description: "원본 스크린샷 묶음 열쇠", required: false, default: "" }
 permissions:
   contents: write
-  models: read
 concurrency:
   group: e2e
   cancel-in-progress: true
@@ -34,6 +35,15 @@ jobs:
           fi
           echo "URL=$URL"
           echo "url=$URL" >> "$GITHUB_OUTPUT"
+      - name: Unpack test pages
+        env:
+          KEY: ${{ github.event.inputs.assets_key }}
+        run: |
+          [ -z "$KEY" ] && exit 0
+          echo "::add-mask::$KEY"
+          openssl enc -d -aes-256-cbc -pbkdf2 -pass "pass:$KEY" -in e2e/assets.enc -out /tmp/assets.tgz
+          mkdir -p e2e-pages && tar xzf /tmp/assets.tgz -C e2e-pages --strip-components=1
+          ls e2e-pages
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -42,10 +52,10 @@ jobs:
       - name: Run on emulator
         uses: reactivecircus/android-emulator-runner@v2
         env:
-          GH_MODELS_TOKEN: ${{ github.token }}
           E2E_URL: ${{ steps.url.outputs.url }}
           E2E_MODE: ${{ github.event.inputs.mode }}
           E2E_PAGES: ${{ github.event.inputs.pages }}
+          E2E_MOCK: ${{ github.event.inputs.mock }}
         with:
           api-level: 33
           target: google_apis

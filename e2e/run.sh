@@ -36,7 +36,7 @@ cat > /tmp/settings.xml <<XML
 <map>
     <string name="lang">ja</string>
     <string name="mode">${E2E_MODE:-auto}</string>
-    <string name="key_github">$GH_MODELS_TOKEN</string>
+    <string name="e2e_mock">${E2E_MOCK:-1}</string>
 </map>
 XML
 adb push /tmp/settings.xml /data/local/tmp/settings.xml
@@ -51,37 +51,58 @@ adb shell 'echo "_ --disable-fre --no-default-browser-check --no-first-run --dis
 adb shell am set-debug-app --persistent com.android.chrome
 # Chrome이 알림 권한 안내 창을 띄우지 않도록 미리 허용합니다.
 adb shell pm grant com.android.chrome android.permission.POST_NOTIFICATIONS
-adb shell am start -a android.intent.action.VIEW -d "$URL" com.android.chrome
-sleep 20
-dismiss
-sleep 10
-dismiss
-# 만화 뷰어를 전체 화면(拡大)으로 엽니다.
-tap_text "拡大"
-sleep 8
-dismiss
-shot 00-site
-cp /tmp/ui.xml $OUT/ui-site.xml 2>/dev/null
 
-adb logcat -c
-adb shell am start -n $PKG/.MainActivity --ez autostart true
-sleep 10
-dismiss
-shot 02-started
-adb shell dumpsys activity services $PKG | head -20 > $OUT/service.txt
-sleep 50
-dismiss
-shot 03-page1-translated
-for i in $(seq 2 $PAGES); do
-  # 일본 만화는 왼쪽을 누르면 다음 페이지입니다.
-  adb shell input tap 60 1300
-  sleep 6
-  shot "p${i}-a-original"
+started=0
+start_app() {
+  [ $started = 1 ] && return
+  adb logcat -c
+  adb shell am start -n $PKG/.MainActivity --ez autostart true
+  sleep 10
+  dismiss
+  shot 02-started
+  adb shell dumpsys activity services $PKG | head -20 > $OUT/service.txt
+  started=1
+}
+
+# 1) 보내 주신 원본 스크린샷(번역 전)을 Chrome에 띄워 확인합니다.
+if [ -d e2e-pages ]; then
+  (cd e2e-pages && python3 -m http.server 8000 >/dev/null 2>&1 &)
+  sleep 2
+  adb reverse tcp:8000 tcp:8000
+  for p in $(ls e2e-pages | grep -oE '^p[0-9]+' | sort -u); do
+    adb shell am start -a android.intent.action.VIEW -d "http://localhost:8000/$p.html" com.android.chrome
+    sleep 8
+    dismiss
+    shot "local-$p-a-original"
+    start_app
+    sleep 75
+    dismiss
+    shot "local-$p-b-translated"
+  done
+fi
+
+# 2) 실제 만화 사이트에서 확인합니다.
+if [ -n "$URL" ]; then
+  adb shell am start -a android.intent.action.VIEW -d "$URL" com.android.chrome
+  sleep 20
+  dismiss
+  sleep 10
+  dismiss
+  cp /tmp/ui.xml $OUT/ui-site.xml 2>/dev/null
+  shot site-p1-a-original
+  start_app
   sleep 60
   dismiss
-  shot "p${i}-b-translated"
-done
+  shot site-p1-b-translated
+  for i in $(seq 2 $PAGES); do
+    adb shell input tap 60 1300
+    sleep 8
+    shot "site-p${i}-a-original"
+    sleep 60
+    dismiss
+    shot "site-p${i}-b-translated"
+  done
+fi
 adb logcat -d -v time -s MangaLens:I AndroidRuntime:E > $OUT/log.txt
 adb logcat -d -v time | grep -v -E "chatty|Finsky|GoogleApi" | tail -3000 > $OUT/all.txt
-adb logcat -d -v time *:E | tail -200 > $OUT/errors.txt
 ls -la $OUT

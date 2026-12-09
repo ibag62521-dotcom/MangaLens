@@ -316,7 +316,6 @@ class MainActivity : Activity() {
         val others = listOf(
             Triple("key_groq", "Groq", "console.groq.com/keys"),
             Triple("key_mistral", "Mistral", "console.mistral.ai/api-keys"),
-            Triple("key_github", "GitHub", "github.com/settings/personal-access-tokens"),
             Triple("key_openrouter", "OpenRouter", "openrouter.ai/keys")
         )
         val hasOther = others.any { !prefs.getString(it.first, "").isNullOrBlank() }
@@ -324,7 +323,7 @@ class MainActivity : Activity() {
             group(*others.map { (pref, name, _) ->
                 fieldRow(name, prefs.getString(pref, "").orEmpty(), "키를 붙여 넣으세요") { prefs.edit().putString(pref, it).apply() }
             }.toTypedArray()),
-            caption("발급: " + others.joinToString("\n") { "${it.second}  ${it.third}" } + "\n(GitHub는 Models 권한이 있는 토큰)")
+            caption("발급: " + others.joinToString("\n") { "${it.second}  ${it.third}" })
         ).apply { visibility = if (hasOther) View.VISIBLE else View.GONE }
         val toggleText = { open: Boolean -> if (open) "다른 서비스 키 접기" else "다른 서비스 키 추가" }
         val toggle = actionRow(toggleText(hasOther), p.blue) {}
@@ -351,7 +350,7 @@ class MainActivity : Activity() {
             stopService(Intent(this, OverlayService::class.java))
             ui.postDelayed({ render() }, 300)
         }, 12)
-        add(caption("온라인 모드에서는 공유 중인 화면 이미지가 사용 중인 서비스(Google·Groq·Mistral·GitHub·OpenRouter)로 전송되고, 무료 등급에서는 제품 개선에 쓰일 수 있어요. 개인정보 화면을 보기 전에는 종료해 주세요."), 16)
+        add(caption("온라인 모드에서는 공유 중인 화면 이미지가 사용 중인 서비스(Google·Groq·Mistral·OpenRouter)로 전송되고, 무료 등급에서는 제품 개선에 쓰일 수 있어요. 개인정보 화면을 보기 전에는 종료해 주세요."), 16)
 
         val scroll = ScrollView(this).apply {
             isVerticalScrollBarEnabled = false
@@ -498,7 +497,7 @@ class MainActivity : Activity() {
 
     private fun start() {
         val mode = prefs.getString("mode", "auto")
-        val hasKey = listOf("key", "key_groq", "key_mistral", "key_github", "key_openrouter")
+        val hasKey = prefs.getString("e2e_mock", "") == "1" || listOf("key", "key_groq", "key_mistral", "key_openrouter")
             .any { !prefs.getString(it, "").isNullOrBlank() }
         if (mode == "offline" && !modelReady()) {
             Toast.makeText(this, "오프라인 모델을 먼저 받아 주세요", Toast.LENGTH_LONG).show()
