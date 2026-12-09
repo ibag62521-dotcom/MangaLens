@@ -683,15 +683,7 @@ class MangaTranslator {
             var received = 0
             val shown = HashSet<Int>()
             val reader = http.inputStream.bufferedReader()
-            while (true) {
-                val line = reader.readLine() ?: break
-                if (!line.startsWith("data:")) continue
-                val payload = line.substring(5).trim()
-                if (payload == "[DONE]") break
-                val delta = runCatching {
-                    JSONObject(payload).optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("delta")?.optString("content")
-                }.getOrNull().orEmpty()
-                if (delta.isEmpty()) continue
+            suspend fun handle(delta: String) {
                 if (raw.length < 3000) raw.append(delta)
                 for (obj in extractor.feed(delta)) {
                     mlog("RAW ${c.model} $obj")
@@ -709,6 +701,32 @@ class MangaTranslator {
                     }
                 }
             }
+            val other = StringBuilder()
+            var firstPayload = ""
+            while (true) {
+                val line = reader.readLine() ?: break
+                if (!line.startsWith("data:")) {
+                    if (other.length < 50000) other.append(line).append('\n')
+                    continue
+                }
+                val payload = line.substring(5).trim()
+                if (payload == "[DONE]") break
+                if (firstPayload.isEmpty()) firstPayload = payload
+                val delta = runCatching {
+                    JSONObject(payload).optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("delta")?.optString("content")
+                }.getOrNull().orEmpty()
+                if (delta.isEmpty() || delta == "null") continue
+                handle(delta)
+            }
+            // 스트리밍을 하지 않고 한 번에 보낸 응답(GitHub Models 등)도 읽습니다.
+            if (raw.isEmpty() && other.isNotBlank()) {
+                val whole = runCatching {
+                    JSONObject(other.toString()).optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message")?.optString("content")
+                }.getOrNull().orEmpty()
+                if (whole.isNotEmpty() && whole != "null") handle(whole)
+                else mlog("읽지 못한 응답: ${other.take(400)}")
+            }
+            if (raw.isEmpty() && firstPayload.isNotEmpty()) mlog("내용 없는 스트림: ${firstPayload.take(400)}")
             if (received == 0 && !Regex("\\[\\s*]").containsMatchIn(raw))
                 throw EmptyResult("응답을 읽지 못했어요 (${c.model}): ${raw.toString().take(100)}")
         } finally {

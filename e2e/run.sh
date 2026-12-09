@@ -47,7 +47,7 @@ adb shell run-as $PKG cp /data/local/tmp/settings.xml shared_prefs/settings.xml
 adb shell rm /data/local/tmp/settings.xml
 
 adb shell pm list packages > $OUT/packages.txt
-adb shell 'echo "_ --disable-fre --no-default-browser-check --no-first-run" > /data/local/tmp/chrome-command-line'
+adb shell 'echo "_ --disable-fre --no-default-browser-check --no-first-run --disable-features=Translate,TranslateUI" > /data/local/tmp/chrome-command-line'
 adb shell am set-debug-app --persistent com.android.chrome
 # Chrome이 알림 권한 안내 창을 띄우지 않도록 미리 허용합니다.
 adb shell pm grant com.android.chrome android.permission.POST_NOTIFICATIONS
@@ -55,6 +55,10 @@ adb shell am start -a android.intent.action.VIEW -d "$URL" com.android.chrome
 sleep 20
 dismiss
 sleep 10
+dismiss
+# 만화 뷰어를 전체 화면(拡大)으로 엽니다.
+tap_text "拡大"
+sleep 8
 dismiss
 shot 00-site
 cp /tmp/ui.xml $OUT/ui-site.xml 2>/dev/null
@@ -71,9 +75,9 @@ shot 03-page1-translated
 for i in $(seq 2 $PAGES); do
   # 일본 만화는 왼쪽을 누르면 다음 페이지입니다.
   adb shell input tap 60 1300
-  sleep 3
+  sleep 6
   shot "p${i}-a-original"
-  sleep 55
+  sleep 60
   dismiss
   shot "p${i}-b-translated"
 done
