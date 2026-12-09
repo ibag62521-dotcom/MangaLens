@@ -80,10 +80,16 @@ class OverlayService : Service() {
         if (x.isEmpty() || y.isEmpty()) return false
         if (x == y) return true
         val (short, long) = if (x.length <= y.length) x to y else y to x
-        return short.length >= 4 && long.contains(short)
+        if (short.length >= 4 && long.contains(short)) return true
+        // 표현만 조금 다른 같은 번역("그룹 이름" / "그룹명")도 같은 대사로 봅니다: 두 글자씩 묶어 70% 이상 겹치면 같음
+        if (short.length < 8 || short.length * 10 < long.length * 6) return false
+        fun pairs(s: String) = s.windowed(2).toSet()
+        val p = pairs(x)
+        val q = pairs(y)
+        return (p intersect q).size * 10 >= minOf(p.size, q.size) * 7
     }
-    private fun near(a: Rect, b: Rect): Boolean {
-        val reach = maxOf(a.width(), a.height(), b.width(), b.height()) * 2.5
+    private fun near(a: Rect, b: Rect, factor: Double = 2.5): Boolean {
+        val reach = maxOf(a.width(), a.height(), b.width(), b.height()) * factor
         val dx = (a.centerX() - b.centerX()).toDouble()
         val dy = (a.centerY() - b.centerY()).toDouble()
         return dx * dx + dy * dy < reach * reach
@@ -94,7 +100,8 @@ class OverlayService : Service() {
     }
     /** 이미 화면에 있는 같은 말풍선의 번호, 없으면 -1 */
     private fun duplicateOf(b: Bubble): Int = bubbleItems.indexOfFirst {
-        (sameText(it.text, b.text) && near(it.box, b.box)) || heavyOverlap(it.box, b.box)
+        // 아주 짧은 대사("흔들", "어?")는 같은 말이 여러 번 나올 수 있어 바로 붙어 있을 때만 중복으로 봅니다.
+        (sameText(it.text, b.text) && near(it.box, b.box, if (norm(b.text).length < 4) 1.0 else 2.5)) || heavyOverlap(it.box, b.box)
     }
     private fun removeBubbleAt(i: Int) {
         runCatching { wm.removeView(bubbleViews[i]) }

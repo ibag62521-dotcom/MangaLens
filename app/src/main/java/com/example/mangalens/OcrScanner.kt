@@ -260,20 +260,7 @@ class OcrScanner(private val lang: String) {
         if (lang == "ja") s.any { it in '぀'..'ヿ' || it in '一'..'鿿' }
         else s.count { it in 'a'..'z' || it in 'A'..'Z' } >= 2
 
-    private fun backgroundOf(bitmap: Bitmap, box: Rect): Int {
-        val colors = mutableListOf<Int>()
-        val pad = 4
-        for (i in 0..8) {
-            val x = box.left + box.width() * i / 8
-            val y = box.top + box.height() * i / 8
-            listOf(x to box.top - pad, x to box.bottom + pad, box.left - pad to y, box.right + pad to y)
-                .forEach { (px, py) ->
-                    colors.add(bitmap.getPixel(px.coerceIn(0, bitmap.width - 1), py.coerceIn(0, bitmap.height - 1)))
-                }
-        }
-        colors.sortBy { Color.luminance(it) }
-        return colors[colors.size / 2]
-    }
+    private fun backgroundOf(bitmap: Bitmap, box: Rect): Int = paperColor(bitmap, box)
 
     /** 글자 인식 모델은 처음 쓸 때 불러오느라 느립니다. 미리 한 번 돌려 둡니다. */
     suspend fun warmUp() {

@@ -93,3 +93,26 @@ fun hasSourceScript(s: String) = s.any { it in '\u3040'..'\u30ff' || it in '\u4e
 
 /** 진단 기록 (adb logcat -s MangaLens). 화면에는 보이지 않습니다. */
 fun mlog(s: String) { android.util.Log.i("MangaLens", s.take(900)) }
+
+/**
+ * 번역 상자를 칠할 '종이 색'을 고릅니다. 상자 안쪽을 고르게 훑어, 글자(어두운 점)를 뺀 가장 흔한 밝기의 색을 씁니다.
+ * 예전에는 상자 바깥 테두리를 재서, 말풍선·해설 상자 밖의 그림이나 스크린톤이 섞여 회색 상자가 되곤 했습니다.
+ */
+fun paperColor(bitmap: android.graphics.Bitmap, box: android.graphics.Rect): Int {
+    val count = IntArray(16)
+    val r = LongArray(16); val g = LongArray(16); val b = LongArray(16)
+    val steps = 24
+    for (iy in 0..steps) for (ix in 0..steps) {
+        val x = (box.left + box.width() * ix / steps).coerceIn(0, bitmap.width - 1)
+        val y = (box.top + box.height() * iy / steps).coerceIn(0, bitmap.height - 1)
+        val p = bitmap.getPixel(x, y)
+        val lum = (android.graphics.Color.red(p) * 3 + android.graphics.Color.green(p) * 6 + android.graphics.Color.blue(p)) / 10
+        val bin = (lum / 16).coerceIn(0, 15)
+        count[bin]++; r[bin] += android.graphics.Color.red(p).toLong(); g[bin] += android.graphics.Color.green(p).toLong(); b[bin] += android.graphics.Color.blue(p).toLong()
+    }
+    // 밝은 쪽(글자 잉크가 아닌 쪽)에서 가장 흔한 밝기를 고르고, 밝은 칸이 거의 없을 때(검은 바탕)만 전체에서 고릅니다.
+    val light = (5..15).maxBy { count[it] }
+    val bin = if (count[light] * 5 >= count.sum()) light else (0..15).maxBy { count[it] }
+    val n = count[bin].coerceAtLeast(1)
+    return android.graphics.Color.rgb((r[bin] / n).toInt(), (g[bin] / n).toInt(), (b[bin] / n).toInt())
+}

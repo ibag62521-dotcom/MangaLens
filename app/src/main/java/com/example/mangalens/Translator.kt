@@ -639,20 +639,7 @@ class MangaTranslator {
         return Bubble(box, ko, glyph, vertical, backgroundOf(bitmap, box))
     }
 
-    private fun backgroundOf(bitmap: Bitmap, box: Rect): Int {
-        val colors = mutableListOf<Int>()
-        val pad = 4
-        for (i in 0..8) {
-            val x = box.left + box.width() * i / 8
-            val y = box.top + box.height() * i / 8
-            listOf(x to box.top - pad, x to box.bottom + pad, box.left - pad to y, box.right + pad to y)
-                .forEach { (px, py) ->
-                    colors.add(bitmap.getPixel(px.coerceIn(0, bitmap.width - 1), py.coerceIn(0, bitmap.height - 1)))
-                }
-        }
-        colors.sortBy { Color.luminance(it) }
-        return colors[colors.size / 2]
-    }
+    private fun backgroundOf(bitmap: Bitmap, box: Rect): Int = paperColor(bitmap, box)
 
     // ---------------- 그 밖의 서비스: 기기가 찾은 위치에 번역만 받아 옵니다 ----------------
 
