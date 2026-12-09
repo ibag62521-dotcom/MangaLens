@@ -108,6 +108,28 @@ if [ -n "$URL" ]; then
     shot "site-p${i}-b-translated"
   done
 fi
+# 3) 버튼 메뉴와 다시 번역(같은 번역은 그대로 두기)을 눌러서 확인합니다.
+if [ $started = 1 ]; then
+  BX=105; BY=598
+  adb shell input swipe $BX $BY $BX $BY 1000   # 길게 누르기: 강제 다시 번역
+  sleep 45
+  shot ui-1-after-retranslate
+  adb shell input tap $BX $BY                  # 짧게 누르기: 메뉴 열기
+  sleep 2
+  shot ui-2-menu-open
+  tap_text "버튼 숨기기"
+  sleep 3
+  shot ui-3-button-hidden
+  adb shell cmd statusbar expand-notifications
+  sleep 3
+  shot ui-4-notification
+  adb shell dumpsys notification --noredact | grep -A3 -i "mangalens" | head -40 > $OUT/notification.txt
+  tap_text "버튼 보이기" || tap_text "버튼 보이기"
+  sleep 3
+  adb shell cmd statusbar collapse
+  sleep 2
+  shot ui-5-button-back
+fi
 [ -n "$SRV" ] && kill $SRV
 adb logcat -d -v time -s MangaLens:I AndroidRuntime:E > $OUT/log.txt
 adb logcat -d -v time | grep -v -E "chatty|Finsky|GoogleApi" | tail -3000 > $OUT/all.txt
