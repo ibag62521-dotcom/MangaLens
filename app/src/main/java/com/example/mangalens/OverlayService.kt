@@ -54,6 +54,9 @@ class OverlayService : Service() {
     companion object {
         @Volatile var running = false
         const val ACTION_CONFIG = "com.example.mangalens.CONFIG"
+        const val ACTION_TOGGLE = "com.example.mangalens.TOGGLE"
+        const val ACTION_SHOW = "com.example.mangalens.SHOW_BUTTON"
+        const val ACTION_STOP = "com.example.mangalens.STOP"
     }
 
     private var cloud: MangaTranslator? = null
@@ -71,6 +74,9 @@ class OverlayService : Service() {
     private val bubbleViews = mutableListOf<View>()
     private val bubbleRects = mutableListOf<Rect>()
     private val bubbleItems = mutableListOf<Bubble>()
+    // 같은 장면을 다시 번역할 때(길게 눌러 강제 번역 등): 기존 말풍선을 지우지 않고 두었다가,
+    // 새 결과와 같은 번역이면 그대로 두고, 달라진 것만 바꿉니다. 끝까지 짝이 없는 옛 말풍선만 지웁니다.
+    private val oldBubbles: MutableSet<Bubble> = java.util.Collections.newSetFromMap(java.util.IdentityHashMap())
 
     // 같은 대사가 두 번 오면(본 번역 + 보충 번역, 모델의 중복 출력) 옆으로 밀어 붙이지 않고 하나만 남깁니다.
     private fun norm(s: String) = s.filter { it.isLetterOrDigit() }
@@ -132,14 +138,19 @@ class OverlayService : Service() {
             if (projection != null) applyConfig(false) else stopSelf()
             return START_NOT_STICKY
         }
+        // 알림창의 버튼(일시정지·버튼 보이기·종료)
+        when (intent.action) {
+            ACTION_TOGGLE -> { if (projection != null) setPaused(!paused); return START_NOT_STICKY }
+            ACTION_SHOW -> {
+                if (projection != null && button == null) { addButton(); refreshNotification() }
+                return START_NOT_STICKY
+            }
+            ACTION_STOP -> { stopSelf(); return START_NOT_STICKY }
+        }
 
         val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(NotificationChannel("run", "번역 실행 중", NotificationManager.IMPORTANCE_LOW))
-        val notification = Notification.Builder(this, "run")
-            .setSmallIcon(R.drawable.ic_app)
-            .setContentTitle("망가렌즈 실행 중")
-            .build()
-        startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        startForeground(1, buildNotification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
 
         wm = getSystemService(WindowManager::class.java)
         // 이미 실행 중인데 화면 공유를 새로 받았다면, 이전 것을 정리하고 새로 시작합니다.
@@ -237,6 +248,7 @@ class OverlayService : Service() {
 
     // 화면 공유를 정리합니다. (설정은 그대로 둡니다)
     private fun stopCapture() {
+        closeMenu()
         loop?.cancel()
         loop = null
         clearOverlay()
@@ -308,7 +320,7 @@ class OverlayService : Service() {
 
     // 상태 표시줄, 떠 있는 버튼, 번역 말풍선이 있는 칸은 비교에서 뺍니다.
     private fun changed(a: IntArray, b: IntArray, width: Int, height: Int, ratio: Float = 0.02f): Boolean {
-        val ignored = bubbleRects + listOfNotNull(buttonRect()) +
+        val ignored = bubbleRects + listOfNotNull(buttonRect(), menuRect()) +
             (if (chip != null) listOf(Rect(0, 0, 100000, dp(90))) else emptyList())
         var total = 0
         var different = 0
@@ -333,11 +345,105 @@ class OverlayService : Service() {
     }
 
     /** 앱 자신이 화면에 띄운 것(떠 있는 버튼, 안내 칩)의 자리: 이 안의 글자는 만화가 아니므로 인식·번역하지 않습니다. */
-    private fun ownRects(): List<Rect> = listOfNotNull(buttonRect(), chip?.let { v ->
+    private fun ownRects(): List<Rect> = listOfNotNull(buttonRect(), menuRect(), chip?.let { v ->
         val p = IntArray(2)
         v.getLocationOnScreen(p)
         if (v.width > 0) Rect(p[0], p[1], p[0] + v.width, p[1] + v.height).apply { inset(-dp(6), -dp(6)) } else Rect(0, 0, 100000, dp(110))
     })
+
+    private fun buildNotification(): Notification {
+        fun pi(action: String, code: Int) = android.app.PendingIntent.getService(
+            this, code, Intent(this, OverlayService::class.java).setAction(action),
+            android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        fun action(label: String, intent: android.app.PendingIntent) =
+            Notification.Action.Builder(null as android.graphics.drawable.Icon?, label, intent).build()
+        val hidden = running && button == null
+        val b = Notification.Builder(this, "run")
+            .setSmallIcon(R.drawable.ic_app)
+            .setContentTitle(if (paused) "망가렌즈 일시정지됨" else "망가렌즈 번역 중")
+            .setContentText(if (hidden) "버튼을 숨겼어요. 여기서 조작할 수 있어요" else "화면의 버튼을 누르면 메뉴가 열려요")
+            .setOngoing(true)
+            .addAction(action(if (paused) "다시 시작" else "일시정지", pi(ACTION_TOGGLE, 11)))
+        if (hidden) b.addAction(action("버튼 보이기", pi(ACTION_SHOW, 12)))
+        b.addAction(action("종료", pi(ACTION_STOP, 13)))
+        return b.build()
+    }
+
+    private fun refreshNotification() {
+        runCatching { getSystemService(NotificationManager::class.java).notify(1, buildNotification()) }
+    }
+
+    // ---------- 떠 있는 버튼의 메뉴: 누르면 옆으로 칸이 펼쳐집니다 ----------
+    private var menu: View? = null
+    private val hideMenu = Runnable { closeMenu() }
+
+    private fun menuRect(): Rect? {
+        val lp = menu?.layoutParams as? WindowManager.LayoutParams ?: return null
+        return Rect(lp.x, lp.y, lp.x + lp.width, lp.y + lp.height).apply { inset(-dp(6), -dp(6)) }
+    }
+
+    private fun closeMenu() {
+        handler.removeCallbacks(hideMenu)
+        val v = menu ?: return
+        menu = null
+        v.animate().alpha(0f).setDuration(140).withEndAction { runCatching { wm.removeView(v) } }.start()
+    }
+
+    private fun toggleMenu() {
+        if (menu != null) { closeMenu(); return }
+        val btn = button ?: return
+        val blp = btn.layoutParams as WindowManager.LayoutParams
+        val blue = Color.parseColor("#007AFF")
+        fun item(label: String, color: Int, onTap: () -> Unit) = TextView(this).apply {
+            text = label
+            textSize = 15f
+            setTextColor(color)
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(dp(18), 0, dp(18), 0)
+            pressable()
+            setOnClickListener { onTap() }
+        }
+        val bar = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            val edge = rounded(Color.argb(0x22, 0, 0, 0), 26)
+            val fill = rounded(Color.WHITE, 26)
+            background = android.graphics.drawable.LayerDrawable(arrayOf(edge, fill)).apply { setLayerInset(1, 1, 1, 1, 1) }
+            elevation = dp(8).toFloat()
+            addView(item(if (paused) "▶  다시 시작" else "Ⅱ  일시정지", blue) { closeMenu(); setPaused(!paused) },
+                android.widget.LinearLayout.LayoutParams(-2, -1))
+            addView(View(this@OverlayService).apply { setBackgroundColor(Color.parseColor("#D8D8DC")) },
+                android.widget.LinearLayout.LayoutParams(1, dp(24)))
+            addView(item("버튼 숨기기", Color.parseColor("#3C3C43")) { closeMenu(); hideButton() },
+                android.widget.LinearLayout.LayoutParams(-2, -1))
+        }
+        bar.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
+        val w = bar.measuredWidth
+        val h = dp(52)
+        val screenW = wm.maximumWindowMetrics.bounds.width()
+        // 버튼이 화면 왼쪽에 있으면 오른쪽으로, 오른쪽에 있으면 왼쪽으로 펼칩니다.
+        val toRight = blp.x + blp.width / 2 < screenW / 2
+        val lp = params(w, h).apply {
+            x = (if (toRight) blp.x + blp.width + dp(8) else blp.x - w - dp(8)).coerceIn(0, maxOf(0, screenW - w))
+            y = blp.y + (blp.height - h) / 2
+        }
+        bar.alpha = 0f
+        bar.translationX = (if (toRight) -dp(14) else dp(14)).toFloat()
+        wm.addView(bar, lp)
+        bar.animate().alpha(1f).translationX(0f).setDuration(200)
+            .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
+        menu = bar
+        handler.postDelayed(hideMenu, 4000)
+    }
+
+    private fun hideButton() {
+        button?.let { runCatching { wm.removeView(it) } }
+        button = null
+        refreshNotification()
+        toast("버튼을 숨겼어요. 알림창에서 일시정지·버튼 보이기·종료를 할 수 있어요")
+    }
 
     private fun buttonRect(): Rect? {
         val lp = button?.layoutParams as? WindowManager.LayoutParams ?: return null
@@ -375,7 +481,7 @@ class OverlayService : Service() {
                     stable = 0
                     nextRequest = 0L
                     staleCount = 0
-                    clearOverlay()
+                    if (force && bubbleItems.isNotEmpty()) oldBubbles.addAll(bubbleItems) else clearOverlay()
                 }
                 val shot = frame ?: continue
                 // 화면이 그대로면 같은 프레임이므로 다시 계산하지 않습니다. 계산은 UI 스레드 밖에서 합니다.
@@ -387,7 +493,7 @@ class OverlayService : Service() {
                 val fresh = done?.let { changed(it, now, shot.width, shot.height, 0.15f) } ?: true
                 if (!fresh) done = now
                 // 화면이 넘어가면 이전 번역을 바로 지웁니다.
-                if (fresh && bubbleViews.isNotEmpty()) {
+                if (fresh && bubbleViews.isNotEmpty() && oldBubbles.isEmpty()) {
                     clearOverlay()
                     done = null
                     stable = 0
@@ -478,9 +584,30 @@ class OverlayService : Service() {
                     }
                     val scene = if (mode == "auto") (if (tier == Tier.LIGHT) "단순한 장면" else "복잡한 장면") else ""
 
-                    val sink: suspend (Bubble) -> Unit = { raw ->
+                    val sink: suspend (Bubble) -> Unit = sink@{ raw ->
                         // 모델이 알려 준 위치는 약간 어긋날 수 있어서, 기기가 찾은 글자 영역까지 넓혀 원문이 삐져나오지 않게 합니다.
                         val bubble = snap(raw, liveItems)
+                        if (oldBubbles.isNotEmpty()) {
+                            val same = bubbleItems.indexOfFirst { it in oldBubbles && sameText(it.text, bubble.text) &&
+                                (heavyOverlap(it.box, bubble.box) || near(it.box, bubble.box, 1.0)) }
+                            if (same >= 0) {
+                                // 번역이 같으면 그대로 둡니다. (다시 그리지 않음)
+                                val kept = bubbleItems[same]
+                                oldBubbles.remove(kept)
+                                collected.add(kept)
+                                count++
+                                if (firstMs < 0) firstMs = SystemClock.elapsedRealtime() - started
+                                mlog("KEEP '${kept.text}'")
+                                return@sink
+                            }
+                            // 같은 자리의 번역이 달라졌으면 옛것을 지우고 새것으로 바꿉니다.
+                            bubbleItems.indices.filter { bubbleItems[it] in oldBubbles && heavyOverlap(bubbleItems[it].box, bubble.box) }
+                                .sortedDescending().forEach { i ->
+                                    mlog("CHANGE '${bubbleItems[i].text}' -> '${bubble.text}'")
+                                    oldBubbles.remove(bubbleItems[i])
+                                    removeBubbleAt(i)
+                                }
+                        }
                         // 화면의 상당 부분을 덮는 비정상적으로 큰 상자는 그리지 않습니다.
                         val tooBig = bubble.box.width().toLong() * bubble.box.height() > 0.12 * shot.width * shot.height ||
                             ownRects().any { heavyOverlap(it, bubble.box) } // 앱의 안내 칩·버튼 글자를 번역한 것
@@ -575,6 +702,7 @@ class OverlayService : Service() {
                                 when {
                                     old == null -> sink(b)
                                     !sameText(old.text, placed.text) -> {} // 같은 자리에 다른 번역: 먼저 것을 둡니다
+                                    norm(old.text) == norm(placed.text) && near(old.box, placed.box, 1.0) -> {} // 같은 번역: 그대로 둡니다
                                     oldLen * 10 <= newLen * 12 -> {
                                         // 같은 대사가 엉뚱한 자리에 먼저 붙었던 것: 글자 인식 위치에 다시 붙입니다.
                                         // 단, 새 자리에 다른 번역이 이미 있으면 지우지 않습니다. (지웠다가 새 것도 못 붙이면 둘 다 사라집니다)
@@ -609,6 +737,11 @@ class OverlayService : Service() {
                                 // 보충 번역이 안 되어도 이미 번역한 부분은 그대로 둡니다.
                             }
                         }
+                    }
+                    if (oldBubbles.isNotEmpty()) {
+                        // 새 결과에 없는 옛 말풍선만 지웁니다.
+                        bubbleItems.indices.filter { bubbleItems[it] in oldBubbles }.sortedDescending().forEach { removeBubbleAt(it) }
+                        oldBubbles.clear()
                     }
                     done = now
                     staleCount = 0
@@ -657,6 +790,8 @@ class OverlayService : Service() {
                     toast("번역 실패: ${e.javaClass.simpleName} ${e.message}")
                     nextRequest = SystemClock.elapsedRealtime() + 15000
                 } finally {
+                    // 다시 번역이 도중에 끝나도(오류·취소) 옛 말풍선 표시는 남기되, 비교 대기 상태는 풉니다.
+                    oldBubbles.clear()
                     // 키 오류 같은 알림은 결과 메시지와 함께 보여줍니다.
                     runCatching {
                         val st = engine.saveState()
@@ -718,6 +853,7 @@ class OverlayService : Service() {
 
     private fun setPaused(value: Boolean) {
         paused = value
+        refreshNotification()
         button?.text = if (value) "▶" else "Ⅱ"
         button?.let { v ->
             // 상태가 바뀔 때 톡 튀어 오르는 반응
@@ -773,6 +909,7 @@ class OverlayService : Service() {
                     val my = e.rawY - downY
                     if (abs(mx) > dp(8) || abs(my) > dp(8)) moved = true
                     if (moved) {
+                        closeMenu()
                         lp.x = startX + mx.toInt()
                         lp.y = startY + my.toInt()
                         wm.updateViewLayout(view, lp)
@@ -787,7 +924,7 @@ class OverlayService : Service() {
                         reset = true
                         if (paused) setPaused(false)
                         toast("이 장면을 강제로 번역해요")
-                    } else setPaused(!paused)
+                    } else toggleMenu()
                 }
             }
             if (e.action == MotionEvent.ACTION_UP && moved) {
@@ -874,6 +1011,7 @@ class OverlayService : Service() {
         bubbleViews.clear()
         bubbleRects.clear()
         bubbleItems.clear()
+        oldBubbles.clear()
     }
 
     // 토스트는 금방 사라져서, 상태를 화면 위쪽에 잠시 띄웁니다. (터치는 통과)
