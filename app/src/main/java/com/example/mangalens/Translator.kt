@@ -349,7 +349,10 @@ class MangaTranslator {
                 recent.joinToString("\n") { "- $it" }
         val ocr = hints?.let { list ->
             "\nOn-device OCR already read these text lines of the page (numbered; may contain misreads, the image is the truth; [..] is furigana):\n" +
-                list.mapIndexed { i, it -> "${i + 1}. ${it.source}${if (it.furigana.isBlank()) "" else " [${it.furigana}]"}" }.joinToString("\n") + "\n"
+                list.mapIndexed { i, it -> "${i + 1}. ${it.source}${if (it.furigana.isBlank()) "" else " [${it.furigana}]"}" }.joinToString("\n") +
+                "\nThese lines are listed from the TOP of the screen to the bottom. Output your items in this same order " +
+                "(the bubble containing line 1 first), so the top of the screen is translated first.\n" +
+                "Check \"i\" carefully: the numbers must point to the lines that are really inside that bubble (same words can appear in different bubbles).\n"
         }.orEmpty()
         val only = if (onlyHints && hints != null)
             "\nIMPORTANT: translate ONLY the bubbles that contain the numbered OCR lines above. Ignore every other bubble on the page.\n" else ""
@@ -456,6 +459,8 @@ class MangaTranslator {
                     for (obj in extractor.feed(text)) {
                         for (bubble in parseMany(obj, bitmap, crop)) {
                             if (emitted.any { overlapsMostly(it, bubble) }) continue
+                            // 일본어가 남아 있는 번역은 보여주지 않습니다. (빠진 곳으로 잡혀 보충 번역이 다시 합니다)
+                            if (lang == "ja" && hasSourceScript(bubble.text)) continue
                             emitted.add(bubble)
                             remember(bubble.text)
                             withContext(Dispatchers.Main) { onBubble(bubble) }
@@ -490,6 +495,14 @@ class MangaTranslator {
         if (ko.isNotEmpty() && ids != null && known != null) {
             val picked = (0 until ids.length()).mapNotNull { known.getOrNull(ids.optInt(it) - 1) }.distinct()
             if (picked.isNotEmpty()) {
+                // 모델이 말풍선 번호를 잘못 짚는 경우(같은 단어가 두 말풍선에 있을 때 등)가 있습니다.
+                // 번호가 가리키는 글자 위치와 모델이 실제로 본 위치가 서로 멀면, 모델이 본 위치를 믿습니다.
+                parse(raw, bitmap, crop)?.let { seen ->
+                    val u = Rect(picked[0].box)
+                    picked.forEach { u.union(it.box) }
+                    val grown = Rect(u).apply { inset(-u.width() / 2, -u.height() / 2) }
+                    if (!Rect.intersects(grown, seen.box)) return listOf(seen)
+                }
                 val viaIds = bubblesFrom(picked, ko)
                 val model = parse(raw, bitmap, crop)
                 // 글자 인식이 일부만 읽었다면(예: 큰 장식 글자에서 후리가나만 읽힘) 모델이 알려 준 상자를 씁니다.

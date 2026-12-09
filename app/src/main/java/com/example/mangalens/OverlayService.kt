@@ -749,10 +749,14 @@ class OverlayService : Service() {
         if (bestCost == 0L) return best
         val w = want.width()
         val h = want.height()
-        val step = dp(12)
-        // 위·아래·좌·우로 조금씩 옮겨 보며 겹침이 가장 적은 자리를 고릅니다.
+        val step = dp(6)
+        // 원문에서 멀리 떨어진 곳에 번역이 뜨면 안 되므로, 말풍선 크기의 1/3 이내에서만 옮겨 봅니다.
+        // 그 안에서 빈자리가 없으면 겹치더라도 원문 위에 그대로 둡니다.
+        val maxShift = maxOf(dp(10), minOf(w, h) / 3)
+        best = clamp(want)
         for (i in 1..30) {
             val d = i * step
+            if (d > maxShift) break
             for ((dx, dy) in listOf(0 to d, 0 to -d, d to 0, -d to 0, d to d, -d to d, d to -d, -d to -d)) {
                 val r = clamp(Rect(want).apply { offset(dx, dy) })
                 val c = cost(r)
@@ -761,10 +765,9 @@ class OverlayService : Service() {
                 }
                 if (c == 0L) return best
             }
-            // 원문 위치에서 너무 멀어지면 그만두고 가장 나은 자리를 씁니다.
-            if (bestCost < w.toLong() * h / 10 && d > h) break
         }
-        return best
+        // 조금 옮겨도 여전히 많이 겹치면 옮기지 않고 원래 자리를 씁니다.
+        return if (bestCost * 4 > w.toLong() * h) clamp(want) else best
     }
 
     private fun clearOverlay() {

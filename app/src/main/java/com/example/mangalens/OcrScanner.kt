@@ -67,7 +67,7 @@ class OcrScanner(private val lang: String) {
             box.inset(-pad, -pad)
             box.intersect(0, 0, bitmap.width, bitmap.height)
             OcrItem(source, furigana, box, glyph, vertical, backgroundOf(bitmap, box))
-        }.sortedWith(compareBy({ it.box.top / 200 }, { -it.box.right })) // 위에서 아래, 오른쪽에서 왼쪽
+        }.sortedWith(compareBy({ it.box.top / maxOf(120, it.glyph * 4) }, { -it.box.right })) // 위에서 아래, 같은 높이에선 오른쪽에서 왼쪽
     }
 
     private fun group(lines: List<OcrLine>): List<List<OcrLine>> {
