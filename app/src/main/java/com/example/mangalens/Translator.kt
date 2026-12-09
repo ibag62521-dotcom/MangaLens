@@ -402,7 +402,8 @@ class MangaTranslator {
             Output only a JSON array. Each item has these keys:
             "i": only if OCR lines are listed above: array of the OCR line numbers that make up this bubble (use the image to decide which lines belong together), or [] if none match
             "b": [ymin,xmin,ymax,xmax] tightly around the original text of that bubble, normalized to 0-1000 
-            "t": the Korean translation
+            "s": the original text of this bubble exactly as printed, read from the image (fix OCR misreads, no furigana). Write it BEFORE "t".
+            "t": the Korean translation of "s"
             "k": (optional) personal names that appear in this bubble, as "原文=한글" separated by ";" (e.g. "薫子=카오루코")
             "n": how many text lines (or columns, if vertical) the original has
             "v": 1 if the original text is vertical, else 0
@@ -493,7 +494,9 @@ class MangaTranslator {
         val ids = item.optJSONArray("i")
         val known = hints
         if (ko.isNotEmpty() && ids != null && known != null) {
-            val picked = (0 until ids.length()).mapNotNull { known.getOrNull(ids.optInt(it) - 1) }.distinct()
+            var picked = (0 until ids.length()).mapNotNull { known.getOrNull(ids.optInt(it) - 1) }.distinct()
+            // 모델이 그림에서 다시 읽은 원문("s")과 번호가 가리키는 글자가 다르면, 원문이 맞는 글자 쪽으로 바로잡습니다.
+            item.optString("s").takeIf { it.isNotBlank() }?.let { picked = remap(picked, it, known) }
             if (picked.isNotEmpty()) {
                 // 모델이 말풍선 번호를 잘못 짚는 경우(같은 단어가 두 말풍선에 있을 때 등)가 있습니다.
                 // 번호가 가리키는 글자 위치와 모델이 실제로 본 위치가 서로 멀면, 모델이 본 위치를 믿습니다.
@@ -516,6 +519,27 @@ class MangaTranslator {
             }
         }
         return listOfNotNull(parse(raw, bitmap, crop))
+    }
+
+    private fun charScore(item: OcrItem, s: String): Double {
+        val a = item.source.filter { it.isLetterOrDigit() }
+        if (a.isEmpty()) return 0.0
+        val pool = s.filter { it.isLetterOrDigit() }.groupingBy { it }.eachCount().toMutableMap()
+        var hit = 0
+        for (c in a) {
+            val n = pool[c] ?: 0
+            if (n > 0) { hit++; pool[c] = n - 1 }
+        }
+        return hit.toDouble() / a.length
+    }
+
+    private fun remap(picked: List<OcrItem>, s: String, known: List<OcrItem>): List<OcrItem> {
+        if (s.count { it.isLetterOrDigit() } < 2) return picked
+        if (picked.isNotEmpty() && picked.map { charScore(it, s) }.average() >= 0.5) return picked
+        val scored = known.filter { it.source.count { c -> c.isLetterOrDigit() } >= 2 && charScore(it, s) >= 0.6 }
+        if (scored.isEmpty()) return picked
+        val best = scored.maxBy { charScore(it, s) * it.source.length }
+        return OcrScanner.clusters(scored, 1.2f).first { best in it }
     }
 
     // 모델이 서로 떨어진 말풍선들을 한 문장으로 묶었으면, 말풍선마다 글자 수에 맞춰 번역을 나눠 각자 제자리에 붙입니다.

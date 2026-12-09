@@ -87,8 +87,14 @@ class OcrScanner(private val lang: String) {
         val large = maxOf(a.glyph, b.glyph)
         val gap = (large * 0.6f).toInt()
         val grown = Rect(a.box).apply { inset(-gap, -gap) }
-        // 후리가나는 크기가 작아도 바로 옆에 있으면 함께 묶습니다.
-        return Rect.intersects(grown, b.box) && small >= large * 0.3f
+        if (!Rect.intersects(grown, b.box)) return false
+        if (small >= large * 0.3) return true
+        // 아주 작은 후리가나(가나만으로 된 작은 줄)도 본문 바로 옆에 붙어 있으면 같은 말풍선으로 묶습니다.
+        // (따로 떨어지면 별개의 대사로 잘못 보내져 번역이 엉뚱해집니다)
+        val (tiny, big) = if (a.glyph < b.glyph) a to b else b to a
+        val kana = tiny.text.isNotEmpty() && tiny.text.all { it in '\u3040'..'\u30ff' || it == 'ー' }
+        val tight = Rect(big.box).apply { inset(-(big.glyph * 0.4f).toInt(), -(big.glyph * 0.4f).toInt()) }
+        return lang == "ja" && kana && Rect.intersects(tight, tiny.box)f
     }
 
     // 세로쓰기는 오른쪽 줄부터, 같은 줄 안에서는 위에서 아래로 읽습니다. (후리가나 조각들도 같은 순서)
@@ -167,7 +173,8 @@ class OcrScanner(private val lang: String) {
         fun tierFor(items: List<OcrItem>, lang: String): Tier {
             val chars = items.sumOf { it.source.length }
             val vertical = items.count { it.vertical }
-            val simple = items.size <= 3 && chars <= (if (lang == "ja") 40 else 90) && !(vertical > 0 && chars > 25)
+            // 가벼운 모델은 오역이 잦아서, 정말 짧은 장면(말풍선 2개 이하, 짧은 대사)에만 씁니다.
+            val simple = items.size <= 2 && chars <= (if (lang == "ja") 24 else 60) && !(vertical > 0 && chars > 16)
             return if (simple) Tier.LIGHT else Tier.STRONG
         }
     }
