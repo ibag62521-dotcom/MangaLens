@@ -66,7 +66,8 @@ start_app() {
 
 # 1) 보내 주신 원본 스크린샷(번역 전)을 Chrome에 띄워 확인합니다.
 if [ -d e2e-pages ]; then
-  (cd e2e-pages && python3 -m http.server 8000 >/dev/null 2>&1 &)
+  python3 -m http.server 8000 --directory e2e-pages >/dev/null 2>&1 &
+  SRV=$!
   sleep 2
   adb reverse tcp:8000 tcp:8000
   for p in $(ls e2e-pages | grep -oE '^p[0-9]+' | sort -u); do
@@ -103,6 +104,7 @@ if [ -n "$URL" ]; then
     shot "site-p${i}-b-translated"
   done
 fi
+[ -n "$SRV" ] && kill $SRV
 adb logcat -d -v time -s MangaLens:I AndroidRuntime:E > $OUT/log.txt
 adb logcat -d -v time | grep -v -E "chatty|Finsky|GoogleApi" | tail -3000 > $OUT/all.txt
 ls -la $OUT

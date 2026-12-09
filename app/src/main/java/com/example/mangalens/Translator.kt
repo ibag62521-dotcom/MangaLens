@@ -171,10 +171,11 @@ class MangaTranslator {
 
     suspend fun translate(bitmap: Bitmap, crop: Rect, itemsOf: suspend () -> List<OcrItem>, tier: Tier, onBubble: suspend (Bubble) -> Unit, hybridOnly: Boolean = false, maxTries: Int = 99, hints: List<OcrItem>? = null) {
         if (mock) {
-            val syll = "가나다라마바사아자차카타파하"
+            val syll = "가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허"
             itemsOf().forEachIndexed { i, it ->
                 val n = (it.source.count { c -> c.isLetterOrDigit() } * 0.9).toInt().coerceAtLeast(2)
-                val text = "${i + 1}번 " + (0 until n).map { k -> syll[(i + k) % syll.length] }.joinToString("")
+                // 말풍선마다 다른 글자 하나를 반복해 서로 비슷해 보이지 않게 합니다. (중복 판정이 테스트 글자에 속지 않도록)
+                val text = "${i + 1}번 " + syll[i % syll.length].toString().repeat(n)
                 withContext(Dispatchers.Main) { onBubble(Bubble(it.box, text, it.glyph, it.vertical, it.background)) }
             }
             lastModel = "점검용"

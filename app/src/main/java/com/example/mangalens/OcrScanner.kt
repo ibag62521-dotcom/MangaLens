@@ -40,7 +40,7 @@ class OcrScanner(private val lang: String) {
             // 아주 큰 글씨(제목, 「それで十分」 같은 강조 대사, 손글씨 외침)는 글자 인식기가 오히려 못 찾습니다.
             // 화면을 절반으로 줄여 한 번 더 읽으면 보통 크기가 되어 잡힙니다.
             val huge = recognize(region, 0.5f, 0)
-            merge(small, large + huge.filter { it.glyph >= 70 })
+            merge(small, large + huge.filter { it.glyph >= 40 })
         } finally {
             region.recycle()
         }
@@ -63,6 +63,11 @@ class OcrScanner(private val lang: String) {
             box.inset(-pad, -pad)
             box.intersect(0, 0, bitmap.width, bitmap.height)
             OcrItem(source, furigana, box, glyph, vertical, backgroundOf(bitmap, box))
+        }.let { found ->
+            // 본문을 못 읽고 후리가나만 따로 남은 것(가나 1~3자, 주변 글자보다 훨씬 작음)은 대사가 아니므로 뺍니다.
+            val sizes = found.map { it.glyph }.sorted()
+            val median = if (sizes.isEmpty()) 0 else sizes[sizes.size / 2]
+            found.filterNot { lang == "ja" && kanaOnly(it.source) && it.source.length <= 3 && it.glyph < median * 0.55f }
         }.sortedWith(compareBy({ it.box.top / maxOf(120, it.glyph * 4) }, { -it.box.right })) // 위에서 아래, 같은 높이에선 오른쪽에서 왼쪽
     }
 
@@ -224,6 +229,18 @@ class OcrScanner(private val lang: String) {
     private fun close(a: OcrLine, b: OcrLine): Boolean {
         val small = minOf(a.glyph, b.glyph)
         val large = maxOf(a.glyph, b.glyph)
+        // 한 말풍선 안의 이웃한 줄: 줄 사이에 후리가나가 끼면 간격이 글자 1개 폭까지 벌어집니다. 줄 방향으로 서로 겹칠 때만 묶습니다.
+        if (small >= large * 0.5f) {
+            if (a.vertical && b.vertical) {
+                val gap = maxOf(a.box.left - b.box.right, b.box.left - a.box.right)
+                val along = minOf(a.box.bottom, b.box.bottom) - maxOf(a.box.top, b.box.top)
+                if (gap <= large * 1.0f && along >= minOf(a.box.height(), b.box.height()) * 0.3f) return true
+            } else if (!a.vertical && !b.vertical) {
+                val gap = maxOf(a.box.top - b.box.bottom, b.box.top - a.box.bottom)
+                val along = minOf(a.box.right, b.box.right) - maxOf(a.box.left, b.box.left)
+                if (gap <= large * 0.9f && along >= minOf(a.box.width(), b.box.width()) * 0.3f) return true
+            }
+        }
         val gap = (large * 0.6f).toInt()
         val grown = Rect(a.box).apply { inset(-gap, -gap) }
         if (!Rect.intersects(grown, b.box)) return false

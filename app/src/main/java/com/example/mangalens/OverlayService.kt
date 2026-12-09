@@ -99,10 +99,11 @@ class OverlayService : Service() {
         return smaller > 0 && overlapArea(a, b) > 0.5 * smaller
     }
     /** 이미 화면에 있는 같은 말풍선의 번호, 없으면 -1 */
-    private fun duplicateOf(b: Bubble): Int = bubbleItems.indexOfFirst {
+    private fun duplicateOf(b: Bubble, except: Int = -1): Int = bubbleItems.indices.firstOrNull { i ->
+        val it = bubbleItems[i]
         // 아주 짧은 대사("흔들", "어?")는 같은 말이 여러 번 나올 수 있어 바로 붙어 있을 때만 중복으로 봅니다.
-        (sameText(it.text, b.text) && near(it.box, b.box, if (norm(b.text).length < 4) 1.0 else 2.5)) || heavyOverlap(it.box, b.box)
-    }
+        i != except && ((sameText(it.text, b.text) && near(it.box, b.box, if (norm(b.text).length < 4) 1.0 else 2.5)) || heavyOverlap(it.box, b.box))
+    } ?: -1
     private fun removeBubbleAt(i: Int) {
         runCatching { wm.removeView(bubbleViews[i]) }
         bubbleViews.removeAt(i)
@@ -554,7 +555,7 @@ class OverlayService : Service() {
                             .sortedBy { ready.indexOf(it) } // 위에서 아래 순서 유지
                         if (pick.isNotEmpty()) mlog("보충 대상 ${pick.size}개: " + pick.joinToString(" | ") { it.source })
                         if (pick.isNotEmpty()) {
-                            val extra: suspend (Bubble) -> Unit = { b ->
+                            val extra: suspend (Bubble) -> Unit = extra@{ b ->
                                 val placed = snap(b, liveItems)
                                 val dup = duplicateOf(placed)
                                 val old = if (dup >= 0) bubbleItems[dup] else null
@@ -565,6 +566,8 @@ class OverlayService : Service() {
                                     !sameText(old.text, placed.text) -> {} // 같은 자리에 다른 번역: 먼저 것을 둡니다
                                     oldLen * 10 <= newLen * 12 -> {
                                         // 같은 대사가 엉뚱한 자리에 먼저 붙었던 것: 글자 인식 위치에 다시 붙입니다.
+                                        // 단, 새 자리에 다른 번역이 이미 있으면 지우지 않습니다. (지웠다가 새 것도 못 붙이면 둘 다 사라집니다)
+                                        if (duplicateOf(placed, except = dup) >= 0) { mlog("보충 교체 취소 '${placed.text}'"); return@extra }
                                         removeBubbleAt(dup)
                                         if (collected.remove(old)) count--
                                         sink(b)
