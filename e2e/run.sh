@@ -127,7 +127,7 @@ if [ $started = 1 ]; then
   cp /tmp/ui.xml $OUT/ui-notif.xml 2>/dev/null
   tap_text "일시정지" && sleep 3 && shot ui-4b-paused-from-notification
   tap_text "다시 시작" && sleep 3
-  tap_text "버튼 보이기"
+  tap_text "누르면 버튼이 다시 나타나요 · 펼치면 일시정지·종료" || tap_text "버튼 보이기"
   sleep 3
   adb shell cmd statusbar collapse
   sleep 2

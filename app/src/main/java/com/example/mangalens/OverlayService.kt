@@ -362,8 +362,11 @@ class OverlayService : Service() {
         val b = Notification.Builder(this, "run")
             .setSmallIcon(R.drawable.ic_app)
             .setContentTitle(if (paused) "망가렌즈 일시정지됨" else "망가렌즈 번역 중")
-            .setContentText(if (hidden) "버튼을 숨겼어요. 여기서 조작할 수 있어요" else "화면의 버튼을 누르면 메뉴가 열려요")
+            .setContentText(if (hidden) "누르면 버튼이 다시 나타나요 · 펼치면 일시정지·종료" else "화면의 버튼을 누르면 메뉴가 열려요")
             .setOngoing(true)
+            // 숨긴 상태에서는 알림을 누르기만 해도 버튼이 다시 나타납니다. 평소에는 앱 설정 화면을 엽니다.
+            .setContentIntent(if (hidden) pi(ACTION_SHOW, 14) else android.app.PendingIntent.getActivity(
+                this, 15, Intent(this, MainActivity::class.java), android.app.PendingIntent.FLAG_IMMUTABLE))
             .addAction(action(if (paused) "다시 시작" else "일시정지", pi(ACTION_TOGGLE, 11)))
         if (hidden) b.addAction(action("버튼 보이기", pi(ACTION_SHOW, 12)))
         b.addAction(action("종료", pi(ACTION_STOP, 13)))
