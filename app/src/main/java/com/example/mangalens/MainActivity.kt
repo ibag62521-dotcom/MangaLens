@@ -32,6 +32,8 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         actionBar?.hide()
         if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
+        // 자동 점검(에뮬레이터 테스트)용: 실행할 때 autostart를 주면 번역 시작을 바로 누른 것처럼 동작합니다.
+        if (savedInstanceState == null && intent?.getBooleanExtra("autostart", false) == true) ui.postDelayed({ start() }, 1500)
     }
 
     override fun onResume() {

@@ -1,0 +1,71 @@
+name: E2E on emulator
+on:
+  workflow_dispatch:
+    inputs:
+      url: { description: "만화 페이지 주소 (비우면 사이트 첫 화면에서 무료 화를 찾음)", required: false, default: "" }
+      mode: { description: "번역 모드", required: false, default: "auto" }
+      pages: { description: "넘겨 볼 페이지 수", required: false, default: "4" }
+permissions:
+  contents: write
+  models: read
+concurrency:
+  group: e2e
+  cancel-in-progress: true
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "9.4.1" }
+      - run: gradle assembleDebug -Pabi=x86_64
+      - name: Find a free episode
+        id: url
+        run: |
+          URL="${{ github.event.inputs.url }}"
+          if [ -z "$URL" ]; then
+            curl -sL -A "Mozilla/5.0 (Linux; Android 13; Pixel 6) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36" https://pocket.shonenmagazine.com/ -o top.html
+            grep -oE '(https://pocket.shonenmagazine.com)?/(episode|title)/[0-9A-Za-z_-]+' top.html | sort | uniq -c | sort -rn | head -20
+            URL=$(grep -oE '(https://pocket.shonenmagazine.com)?/episode/[0-9A-Za-z_-]+' top.html | head -1)
+            case "$URL" in /*) URL="https://pocket.shonenmagazine.com$URL";; esac
+          fi
+          echo "URL=$URL"
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Run on emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        env:
+          GH_MODELS_TOKEN: ${{ github.token }}
+          E2E_URL: ${{ steps.url.outputs.url }}
+          E2E_MODE: ${{ github.event.inputs.mode }}
+          E2E_PAGES: ${{ github.event.inputs.pages }}
+        with:
+          api-level: 33
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          cores: 4
+          ram-size: 4096M
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          script: bash e2e/run.sh
+      # 저장소가 공개라서, 만화 화면이 담긴 결과는 공개키로 암호화해 e2e-results 브랜치에 올립니다.
+      - name: Publish encrypted results
+        if: always()
+        run: |
+          [ -d e2e-out ] || exit 0
+          tar czf r.tgz e2e-out
+          openssl rand -hex 32 > k
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass file:k -in r.tgz -out r.enc
+          openssl pkeyutl -encrypt -pubin -inkey e2e/pub.pem -in k -out k.enc
+          mkdir pub && cp r.enc k.enc pub/ && cd pub
+          git init -q && git checkout -q -b e2e-results
+          git add . && git -c user.name=ci -c user.email=ci@example.com commit -qm "e2e $GITHUB_RUN_ID"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}.git" e2e-results

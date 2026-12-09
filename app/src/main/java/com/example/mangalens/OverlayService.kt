@@ -415,7 +415,12 @@ class OverlayService : Service() {
                     scope.launch { engine.warmUp() } // 서버 연결도 미리 열어 둡니다
                     val ocrJob = scope.async {
                         try {
-                            withContext(Dispatchers.Default) { scanner?.scan(shot, crop) }.also { liveItems = it; ocrMs = SystemClock.elapsedRealtime() - started }
+                            withContext(Dispatchers.Default) { scanner?.scan(shot, crop) }.also {
+                                liveItems = it
+                                ocrMs = SystemClock.elapsedRealtime() - started
+                                mlog("OCR ${it?.size ?: 0}개 ${ocrMs}ms")
+                                it?.forEachIndexed { i, o -> mlog("OCR#${i + 1} '${o.source}' [${o.furigana}] ${o.box.toShortString()} g=${o.glyph} v=${o.vertical}") }
+                            }
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
@@ -444,7 +449,12 @@ class OverlayService : Service() {
                         // 모델이 알려 준 위치는 약간 어긋날 수 있어서, 기기가 찾은 글자 영역까지 넓혀 원문이 삐져나오지 않게 합니다.
                         val bubble = snap(raw, liveItems)
                         // 화면의 상당 부분을 덮는 비정상적으로 큰 상자는 그리지 않습니다.
-                        if (bubble.box.width().toLong() * bubble.box.height() <= 0.12 * shot.width * shot.height && duplicateOf(bubble) < 0) {
+                        val tooBig = bubble.box.width().toLong() * bubble.box.height() > 0.12 * shot.width * shot.height
+                        val dupAt = if (tooBig) -1 else duplicateOf(bubble)
+                        if (tooBig) mlog("SKIP 너무 큼 '${bubble.text}' ${bubble.box.toShortString()}")
+                        else if (dupAt >= 0) mlog("SKIP 중복 '${bubble.text}' ~ '${bubbleItems[dupAt].text}'")
+                        if (!tooBig && dupAt < 0) {
+                            mlog("ADD '${bubble.text}' ${bubble.box.toShortString()} g=${bubble.glyph} v=${bubble.vertical} (모델 ${raw.box.toShortString()})")
                             count++
                             if (firstMs < 0) firstMs = SystemClock.elapsedRealtime() - started
                             collected.add(bubble)
@@ -520,6 +530,7 @@ class OverlayService : Service() {
                             .sortedByDescending { it.glyph.toLong() * it.source.length }
                             .take(14)
                             .sortedBy { ready.indexOf(it) } // 위에서 아래 순서 유지
+                        if (pick.isNotEmpty()) mlog("보충 대상 ${pick.size}개: " + pick.joinToString(" | ") { it.source })
                         if (pick.isNotEmpty()) {
                             val extra: suspend (Bubble) -> Unit = { b ->
                                 val placed = snap(b, liveItems)
@@ -840,6 +851,7 @@ class OverlayService : Service() {
     }
 
     private fun toast(s: String) {
+        mlog("TOAST $s")
         lastStatus = s
         handler.removeCallbacks(hideChip)
         val view = chip ?: TextView(this).apply {

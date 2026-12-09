@@ -89,3 +89,7 @@ fun checkedPrompt(lang: String, items: List<OcrItem>, glossary: String, recent: 
 }
 
 fun hasSourceScript(s: String) = s.any { it in '\u3040'..'\u30ff' || it in '\u4e00'..'\u9fff' }
+
+
+/** 진단 기록 (adb logcat -s MangaLens). 화면에는 보이지 않습니다. */
+fun mlog(s: String) { android.util.Log.i("MangaLens", s.take(900)) }

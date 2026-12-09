@@ -489,6 +489,7 @@ class MangaTranslator {
                     val text = (0 until pieces.length()).joinToString("") { pieces.getJSONObject(it).optString("text") }
                     if (raw.length < 3000) raw.append(text)
                     for (obj in extractor.feed(text)) {
+                        mlog("RAW ${c.model} $obj")
                         for (bubble in parseMany(obj, bitmap, crop)) {
                             if (emitted.any { overlapsMostly(it, bubble) }) continue
                             // 일본어가 남아 있는 번역은 보여주지 않습니다. (빠진 곳으로 잡혀 보충 번역이 다시 합니다)
@@ -702,6 +703,7 @@ class MangaTranslator {
                 if (delta.isEmpty()) continue
                 if (raw.length < 3000) raw.append(delta)
                 for (obj in extractor.feed(delta)) {
+                    mlog("RAW ${c.model} $obj")
                     received++
                     val o = runCatching { JSONObject(obj) }.getOrNull() ?: continue
                     val text = o.optString("t").trim()
