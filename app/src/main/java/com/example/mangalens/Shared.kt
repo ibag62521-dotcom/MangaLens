@@ -1,5 +1,6 @@
 package com.example.mangalens
 
+import android.graphics.Rect
 import org.json.JSONArray
 
 // 스트리밍으로 도착하는 JSON 문자열 배열에서, 완성된 문자열을 하나씩 꺼냅니다.
@@ -90,6 +91,40 @@ fun checkedPrompt(lang: String, items: List<OcrItem>, glossary: String, recent: 
 
 fun hasSourceScript(s: String) = s.any { it in '\u3040'..'\u30ff' || it in '\u4e00'..'\u9fff' }
 
+
+private fun normalizedSource(text: String): String =
+    java.text.Normalizer.normalize(text, java.text.Normalizer.Form.NFKC)
+        .filter { it.isLetterOrDigit() }.lowercase()
+
+/** 원문에서 OCR 줄을 찾습니다. 긴 줄은 제한된 인식 오류를 허용합니다. */
+fun sourceMatches(read: String, ocr: String): Boolean {
+    val text = normalizedSource(read)
+    val line = normalizedSource(ocr)
+    if (line.isEmpty() || text.isEmpty()) return false
+    if (line in text) return true
+    // 짧은 감탄사나 의성어는 한 글자만 달라도 다른 말로 봅니다.
+    val tolerance = line.length / 5
+    if (tolerance == 0 || line.length - text.length > tolerance) return false
+    // 시작 위치가 다른 문자열을 허용하되, 글자의 순서까지 확인합니다.
+    var previous = IntArray(text.length + 1)
+    var current = IntArray(text.length + 1)
+    for ((index, char) in line.withIndex()) {
+        current[0] = index + 1
+        for (j in 1..text.length) {
+            current[j] = minOf(current[j - 1] + 1, previous[j] + 1,
+                previous[j - 1] + if (char == text[j - 1]) 0 else 1)
+        }
+        val swap = previous
+        previous = current
+        current = swap
+    }
+    return previous.min() <= tolerance
+}
+
+fun overlapArea(a: Rect, b: Rect): Long {
+    val overlap = Rect(a)
+    return if (overlap.intersect(b)) overlap.width().toLong() * overlap.height() else 0L
+}
 
 /** 진단 기록 (adb logcat -s MangaLens). 화면에는 보이지 않습니다. */
 fun mlog(s: String) { android.util.Log.i("MangaLens", s.take(900)) }

@@ -71,7 +71,7 @@ class OfflineTranslator(private val context: Context, private val modelPath: Str
         translateAll(items) { i, ko ->
             val item = items.getOrNull(i) ?: return@translateAll
             withContext(Dispatchers.Main) {
-                onBubble(Bubble(item.box, ko, item.glyph, item.vertical, item.background))
+                onBubble(Bubble(item.box, ko, item.glyph, item.vertical, item.background, item.source))
             }
         }
     }

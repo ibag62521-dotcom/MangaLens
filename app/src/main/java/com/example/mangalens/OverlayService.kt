@@ -559,6 +559,7 @@ class OverlayService : Service() {
                     // 2) 기기에서 글자를 찾습니다. 빠름·정확 모드는 글자 인식과 번역 요청을 동시에 시작해 시간을 줄입니다.
                     //    자동 모드는 글자 인식 결과로 빈 페이지를 건너뛰고 모델을 고르기 때문에 먼저 합니다.
                     val local = offline
+                    var canCache = true
                     val useOffline = mode == "offline" ||
                         (local != null && (!engine.hasUsable() || engine.nextAvailable() > SystemClock.elapsedRealtime()))
                     val parallel = !useOffline && (mode == "fast" || mode == "quality")
@@ -616,18 +617,18 @@ class OverlayService : Service() {
 
                     var recovering = false
                     // Coverage is directional: a tiny overlap with a neighbouring bubble is not a translation.
-                    fun covered(item: OcrItem): Boolean {
+                    fun covers(bubble: Bubble, item: OcrItem): Boolean {
                         val area = item.box.width().toLong() * item.box.height()
-                        return area > 0 && collected.any { b ->
-                            b.text.isNotBlank() && b.box.contains(item.box.centerX(), item.box.centerY()) &&
-                                overlapArea(item.box, b.box) * 10 >= area * 8
-                        }
+                        return area > 0 && bubble.box.contains(item.box.centerX(), item.box.centerY()) &&
+                            overlapArea(item.box, bubble.box) * 10 >= area * 8 && sourceMatches(bubble.source, item.source)
                     }
+                    fun covered(item: OcrItem) = collected.any { covers(it, item) }
                     val sink: suspend (Bubble) -> Unit = sink@{ raw ->
                         // 모델이 알려 준 위치는 약간 어긋날 수 있어서, 기기가 찾은 글자 영역까지 넓혀 원문이 삐져나오지 않게 합니다.
-                        val bubble = if (recovering) raw else snap(raw, liveItems)
+                        val bubble = snap(raw, liveItems)
                         if (oldBubbles.isNotEmpty()) {
                             val same = bubbleItems.indexOfFirst { it in oldBubbles && sameText(it.text, bubble.text) &&
+                                sourceMatches(bubble.source, it.source) &&
                                 (heavyOverlap(it.box, bubble.box) || near(it.box, bubble.box, 1.0)) }
                             if (same >= 0) {
                                 // 번역이 같으면 그대로 둡니다. (다시 그리지 않음)
@@ -650,12 +651,23 @@ class OverlayService : Service() {
                         // 화면의 상당 부분을 덮는 비정상적으로 큰 상자는 그리지 않습니다.
                         val tooBig = bubble.box.width().toLong() * bubble.box.height() > 0.18 * shot.width * shot.height ||
                             ownRects().any { heavyOverlap(it, bubble.box) } // 앱의 안내 칩·버튼 글자를 번역한 것
-                        val dupAt = if (tooBig) -1 else if (!recovering) duplicateOf(bubble) else bubbleItems.indexOfFirst { existing ->
+                        var dupAt = if (tooBig) -1 else if (!recovering) duplicateOf(bubble) else bubbleItems.indexOfFirst { existing ->
                             val area = bubble.box.width().toLong() * bubble.box.height()
                             val existingArea = existing.box.width().toLong() * existing.box.height()
                             val overlap = overlapArea(existing.box, bubble.box)
                             area > 0 && existingArea > 0 && overlap * 10 >= area * 8 &&
                                 overlap * 10 >= existingArea * 6
+                        }
+                        if (recovering && dupAt >= 0) {
+                            val existing = bubbleItems[dupAt]
+                            val detected = liveItems.orEmpty()
+                            if (detected.any { covers(bubble, it) && !covered(it) } &&
+                                detected.none { covers(existing, it) && !covers(bubble, it) }) {
+                                collected.remove(existing)
+                                removeBubbleAt(dupAt)
+                                count--
+                                dupAt = -1
+                            }
                         }
                         if (tooBig) mlog("SKIP 너무 큼 '${bubble.text}' ${bubble.box.toShortString()}")
                         else if (dupAt >= 0) mlog("SKIP 중복 '${bubble.text}' ~ '${bubbleItems[dupAt].text}'")
@@ -684,6 +696,7 @@ class OverlayService : Service() {
                             engine.translate(shot, crop, itemsOf, tier, sink, hints = items)
                             label = engine.lastModel
                             trail = engine.lastTrail
+                            canCache = engine.lastRequestComplete
                         } catch (e: ApiException) {
                             val fallback = itemsOf()
                             if ((e.code == 429 || e.code == 401 || e.code == 599) && local != null && !fallback.isNullOrEmpty()) {
@@ -697,17 +710,25 @@ class OverlayService : Service() {
                         }
                     }
                     // 4) 모델이 빠뜨린 글자가 없는지 기기가 찾은 글자와 대조해, 빠진 곳만 다시 번역합니다.
-                    if (parallel) items = ocrJob.await()
                     // 빠진 글자 찾기와 상자 넓히기는 작은 글씨까지 읽은 정밀 인식 결과로 합니다.
-                    val ready = if (items != null || parallel) (fullJob.await() ?: items) else items
+                    val precise = fullJob.await().orEmpty()
+                    val quick = ocrJob.await().orEmpty()
+                    val ready = precise + quick.filter { first ->
+                        precise.none { better ->
+                            val area = first.box.width().toLong() * first.box.height()
+                            overlapArea(first.box, better.box) * 10 >= area * 8 &&
+                                sourceMatches(better.source, first.source)
+                        }
+                    }
+                    liveItems = ready
                     // Never hide an unverified neighbouring line by merely expanding a translated box.
                     // Reconcile every OCR candidate, including short lines, in bounded batches.
-                    val candidates = ready.orEmpty()
+                    val candidates = ready
                     recovering = true
                     try {
                         // A detector cannot recover text that it never detected. Independently inspect
                         // overlapping high-resolution regions, even when full-page OCR reported zero.
-                        if (!useOffline && mode != "fast" && engine.hasVisionUsable()) {
+                        if (!useOffline && mode != "fast" && !engine.mock && engine.hasVisionUsable()) {
                             val tiles = if (crop.height() >= crop.width()) {
                                 val mid = crop.centerY()
                                 val pad = crop.height() / 8
@@ -720,15 +741,20 @@ class OverlayService : Service() {
                                     Rect(mid - pad, crop.top, crop.right, crop.bottom))
                             }
                             for ((index, tile) in tiles.withIndex()) {
-                                if (!engine.hasVisionUsable()) break
+                                if (!engine.hasVisionUsable()) {
+                                    canCache = false
+                                    break
+                                }
                                 val before = collected.size
                                 try {
                                     engine.translate(shot, tile, { emptyList() }, Tier.STRONG, sink,
                                         maxTries = 2, visionOnly = true)
+                                    canCache = canCache && engine.lastRequestComplete
                                     mlog("VISION_TILE index=${index + 1} added=${collected.size - before}")
                                 } catch (e: CancellationException) {
                                     throw e
                                 } catch (e: Exception) {
+                                    canCache = false
                                     mlog("VISION_TILE failed ${e.javaClass.simpleName}")
                                 }
                             }
@@ -774,7 +800,7 @@ class OverlayService : Service() {
                     }
                     done = now
                     staleCount = 0
-                    if (collected.isNotEmpty() && unresolved == 0) {
+                    if (canCache && collected.isNotEmpty() && unresolved == 0) {
                         cache.addFirst(Cached(lang, mode, shot.width, shot.height, now, collected.toList()))
                         while (cache.size > 6) cache.removeLast()
                     }
@@ -857,7 +883,9 @@ class OverlayService : Service() {
     private fun snap(b: Bubble, items: List<OcrItem>?): Bubble {
         if (items.isNullOrEmpty()) return b
         val area = Rect(b.box).apply { inset(-b.box.width() / 10, -b.box.height() / 10) }
-        val near = items.filter { area.contains(it.box.centerX(), it.box.centerY()) }
+        val near = items.filter {
+            area.contains(it.box.centerX(), it.box.centerY()) && sourceMatches(b.source, it.source)
+        }
         if (near.isEmpty()) return b
         // 이웃한 다른 말풍선의 글자까지 합쳐져 상자가 커지지 않게, 모델이 가리킨 곳과 가장 많이 겹치는 한 덩어리만 씁니다.
         val groups = OcrScanner.clusters(near)
@@ -878,7 +906,8 @@ class OverlayService : Service() {
         if (textArea * 10 < modelArea && modelArea < pageArea / 10) return b
         if (modelArea <= textArea * 1.6) union.union(b.box)
         val glyphs = inside.map { it.glyph }.sorted()
-        return Bubble(union, b.text, glyphs[glyphs.size / 2], inside.count { it.vertical } * 2 > inside.size, inside[0].background)
+        return b.copy(box = union, glyph = glyphs[glyphs.size / 2],
+            vertical = inside.count { it.vertical } * 2 > inside.size, background = inside[0].background)
     }
 
     private fun setPaused(value: Boolean) {
@@ -995,10 +1024,7 @@ class OverlayService : Service() {
         }
     }
 
-    private fun overlapArea(a: Rect, b: Rect): Long {
-        val r = Rect(a)
-        return if (r.intersect(b)) r.width().toLong() * r.height() else 0L
-    }
+
 
     // 이미 놓인 말풍선·버튼과 겹치지 않는 가장 가까운 자리를 찾습니다.
     private fun place(want: Rect, sw: Int, sh: Int): Rect {
