@@ -85,7 +85,7 @@ fi
 
 # 2) 실제 만화 사이트들에서 확인합니다.
 n=0
-printf 'site\turl\tmode\tocr_events\toverlay_adds\tstale_events\terrors\tassessment\n' > "$OUT/site-summary.tsv"
+printf 'site\turl\tmode\tocr_events\toverlay_adds\tstale_events\terrors\tassessment\tcoverage_checks\tunresolved_ocr_regions\n' > "$OUT/site-summary.tsv"
 for URL in $URL; do
   n=$((n+1))
   adb shell am start -a android.intent.action.VIEW -d "$URL" com.android.chrome
@@ -120,8 +120,13 @@ for URL in $URL; do
   stale=$(grep -c "STALE " "$log" || true)
   errors=$(grep -Ec "AndroidRuntime|내부 오류|번역 실패|글자 인식 실패|표시 오류" "$log" || true)
   mode=mock; [ -n "$GEMINI_KEY" ] && mode=live
-  assessment=needs_visual_review; [ "$adds" -eq 0 ] && assessment=no_overlay_observed
-  printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$n" "$URL" "$mode" "$ocr" "$adds" "$stale" "$errors" "$assessment" >> "$OUT/site-summary.tsv"
+  checks=$(grep -c 'COVERAGE total=' "$log" || true)
+  unresolved=$(sed -n 's/.*COVERAGE total=[0-9]* unresolved=\([0-9]*\).*/\1/p' "$log" | awk '{s+=$1} END {print s+0}')
+  assessment=needs_visual_review
+  [ "$adds" -eq 0 ] && assessment=no_overlay_observed
+  [ "$checks" -eq 0 ] && assessment=no_coverage_check
+  [ "$unresolved" -gt 0 ] && assessment=unresolved_ocr_candidates
+  printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$n" "$URL" "$mode" "$ocr" "$adds" "$stale" "$errors" "$assessment" "$checks" "$unresolved" >> "$OUT/site-summary.tsv"
 done
 
 # 3) 버튼 메뉴와 다시 번역(같은 번역은 그대로 두기)을 눌러서 확인합니다.
