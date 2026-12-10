@@ -108,7 +108,7 @@ class OverlayService : Service() {
     private fun duplicateOf(b: Bubble, except: Int = -1): Int = bubbleItems.indices.firstOrNull { i ->
         val it = bubbleItems[i]
         // 아주 짧은 대사("흔들", "어?")는 같은 말이 여러 번 나올 수 있어 바로 붙어 있을 때만 중복으로 봅니다.
-        i != except && ((sameText(it.text, b.text) && near(it.box, b.box, 0.35)) || heavyOverlap(it.box, b.box))
+        i != except && heavyOverlap(it.box, b.box) && (sameText(it.text, b.text) || norm(it.text) == norm(b.text))
     } ?: -1
     private fun removeBubbleAt(i: Int) {
         runCatching { wm.removeView(bubbleViews[i]) }
@@ -571,7 +571,7 @@ class OverlayService : Service() {
                     val own = ownRects()
                     suspend fun read(quick: Boolean): List<OcrItem>? = try {
                         withContext(Dispatchers.Default) { scanner?.scan(shot, crop, quick) }
-                            ?.filter { o -> own.none { Rect.intersects(it, o.box) } }
+                            ?.filter { o -> own.none { it.contains(o.box.centerX(), o.box.centerY()) && heavyOverlap(it, o.box) } }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
@@ -648,12 +648,14 @@ class OverlayService : Service() {
                                 }
                         }
                         // 화면의 상당 부분을 덮는 비정상적으로 큰 상자는 그리지 않습니다.
-                        val tooBig = bubble.box.width().toLong() * bubble.box.height() > 0.12 * shot.width * shot.height ||
+                        val tooBig = bubble.box.width().toLong() * bubble.box.height() > 0.18 * shot.width * shot.height ||
                             ownRects().any { heavyOverlap(it, bubble.box) } // 앱의 안내 칩·버튼 글자를 번역한 것
                         val dupAt = if (tooBig) -1 else if (!recovering) duplicateOf(bubble) else bubbleItems.indexOfFirst { existing ->
                             val area = bubble.box.width().toLong() * bubble.box.height()
-                            area > 0 && existing.box.contains(bubble.box.centerX(), bubble.box.centerY()) &&
-                                overlapArea(existing.box, bubble.box) * 10 >= area * 8
+                            val existingArea = existing.box.width().toLong() * existing.box.height()
+                            val overlap = overlapArea(existing.box, bubble.box)
+                            area > 0 && existingArea > 0 && overlap * 10 >= area * 8 &&
+                                overlap * 10 >= existingArea * 6
                         }
                         if (tooBig) mlog("SKIP 너무 큼 '${bubble.text}' ${bubble.box.toShortString()}")
                         else if (dupAt >= 0) mlog("SKIP 중복 '${bubble.text}' ~ '${bubbleItems[dupAt].text}'")
@@ -703,6 +705,34 @@ class OverlayService : Service() {
                     val candidates = ready.orEmpty()
                     recovering = true
                     try {
+                        // A detector cannot recover text that it never detected. Independently inspect
+                        // overlapping high-resolution regions, even when full-page OCR reported zero.
+                        if (!useOffline && mode != "fast" && engine.hasVisionUsable()) {
+                            val tiles = if (crop.height() >= crop.width()) {
+                                val mid = crop.centerY()
+                                val pad = crop.height() / 8
+                                listOf(Rect(crop.left, crop.top, crop.right, mid + pad),
+                                    Rect(crop.left, mid - pad, crop.right, crop.bottom))
+                            } else {
+                                val mid = crop.centerX()
+                                val pad = crop.width() / 8
+                                listOf(Rect(crop.left, crop.top, mid + pad, crop.bottom),
+                                    Rect(mid - pad, crop.top, crop.right, crop.bottom))
+                            }
+                            for ((index, tile) in tiles.withIndex()) {
+                                if (!engine.hasVisionUsable()) break
+                                val before = collected.size
+                                try {
+                                    engine.translate(shot, tile, { emptyList() }, Tier.STRONG, sink,
+                                        maxTries = 2, visionOnly = true)
+                                    mlog("VISION_TILE index=${index + 1} added=${collected.size - before}")
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    mlog("VISION_TILE failed ${e.javaClass.simpleName}")
+                                }
+                            }
+                        }
                         for (pass in 0 until 2) {
                             val pending = candidates.filterNot(::covered)
                             if (pending.isEmpty()) break
