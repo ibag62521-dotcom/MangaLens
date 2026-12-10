@@ -614,9 +614,18 @@ class OverlayService : Service() {
                     }
                     val scene = if (mode == "auto") (if (tier == Tier.LIGHT) "단순한 장면" else "복잡한 장면") else ""
 
+                    var recovering = false
+                    // Coverage is directional: a tiny overlap with a neighbouring bubble is not a translation.
+                    fun covered(item: OcrItem): Boolean {
+                        val area = item.box.width().toLong() * item.box.height()
+                        return area > 0 && collected.any { b ->
+                            b.text.isNotBlank() && b.box.contains(item.box.centerX(), item.box.centerY()) &&
+                                overlapArea(item.box, b.box) * 10 >= area * 8
+                        }
+                    }
                     val sink: suspend (Bubble) -> Unit = sink@{ raw ->
                         // 모델이 알려 준 위치는 약간 어긋날 수 있어서, 기기가 찾은 글자 영역까지 넓혀 원문이 삐져나오지 않게 합니다.
-                        val bubble = snap(raw, liveItems)
+                        val bubble = if (recovering) raw else snap(raw, liveItems)
                         if (oldBubbles.isNotEmpty()) {
                             val same = bubbleItems.indexOfFirst { it in oldBubbles && sameText(it.text, bubble.text) &&
                                 (heavyOverlap(it.box, bubble.box) || near(it.box, bubble.box, 1.0)) }
@@ -641,16 +650,20 @@ class OverlayService : Service() {
                         // 화면의 상당 부분을 덮는 비정상적으로 큰 상자는 그리지 않습니다.
                         val tooBig = bubble.box.width().toLong() * bubble.box.height() > 0.12 * shot.width * shot.height ||
                             ownRects().any { heavyOverlap(it, bubble.box) } // 앱의 안내 칩·버튼 글자를 번역한 것
-                        val dupAt = if (tooBig) -1 else duplicateOf(bubble)
+                        val dupAt = if (tooBig) -1 else if (!recovering) duplicateOf(bubble) else bubbleItems.indexOfFirst { existing ->
+                            val area = bubble.box.width().toLong() * bubble.box.height()
+                            area > 0 && existing.box.contains(bubble.box.centerX(), bubble.box.centerY()) &&
+                                overlapArea(existing.box, bubble.box) * 10 >= area * 8
+                        }
                         if (tooBig) mlog("SKIP 너무 큼 '${bubble.text}' ${bubble.box.toShortString()}")
                         else if (dupAt >= 0) mlog("SKIP 중복 '${bubble.text}' ~ '${bubbleItems[dupAt].text}'")
                         if (!tooBig && dupAt < 0) {
                             mlog("ADD '${bubble.text}' ${bubble.box.toShortString()} g=${bubble.glyph} v=${bubble.vertical} (모델 ${raw.box.toShortString()})")
-                            count++
-                            if (firstMs < 0) firstMs = SystemClock.elapsedRealtime() - started
-                            collected.add(bubble)
                             try {
                                 addBubble(bubble)
+                                count++
+                                if (firstMs < 0) firstMs = SystemClock.elapsedRealtime() - started
+                                collected.add(bubble)
                             } catch (e: Exception) {
                                 toast("표시 오류: ${e.javaClass.simpleName} ${e.message}")
                             }
@@ -685,90 +698,45 @@ class OverlayService : Service() {
                     if (parallel) items = ocrJob.await()
                     // 빠진 글자 찾기와 상자 넓히기는 작은 글씨까지 읽은 정밀 인식 결과로 합니다.
                     val ready = if (items != null || parallel) (fullJob.await() ?: items) else items
-                    // 4-1) 말풍선 바로 옆에 붙은 글자 줄(예: 위쪽의 全部)이 번역 상자 밖에 살짝 걸쳐 원문이 보이면, 상자를 그 줄까지 넓힙니다.
-                    if (ready != null && label != "오프라인(Gemma 4)") for (item in ready) {
-                        val cx = item.box.centerX()
-                        val cy = item.box.centerY()
-                        if (bubbleItems.any { it.box.contains(cx, cy) }) continue
-                        val idx = bubbleItems.indexOfFirst { b ->
-                            val reach = maxOf(b.glyph, item.glyph) * 2
-                            Rect(b.box).apply { inset(-reach, -reach) }.contains(cx, cy)
-                        }
-                        if (idx < 0) continue
-                        val old = bubbleItems[idx]
-                        val grown = Rect(old.box).apply { union(item.box) }
-                        if (grown.width().toLong() * grown.height() > 1.8 * old.box.width() * old.box.height()) continue
-                        val wider = old.copy(box = grown)
-                        removeBubbleAt(idx)
-                        runCatching { addBubble(wider) }
-                        val at = collected.indexOf(old)
-                        if (at >= 0) collected[at] = wider
-                    }
-                    if (ready != null && label != "오프라인(Gemma 4)") {
-                        // 모델이 빠뜨린 글자를 기기가 찾은 글자와 대조합니다. 겹침이 아니라 '중심이 말풍선 안에 있는지'로 판단해
-                        // 위치가 조금 어긋난 것을 빠진 것으로 오해하지 않게 합니다.
-                        val missing = ready.filter { item ->
-                            item.source.length >= 2 && collected.none { b ->
-                                val wide = Rect(b.box).apply { inset(-b.box.width() / 4, -b.box.height() / 4) }
-                                wide.contains(item.box.centerX(), item.box.centerY()) || Rect(item.box).intersect(b.box)
-                            }
-                        }
-                        // 예전에는 '빠진 글자'가 많으면 통째로 포기해 진짜 대사(…完全に 등)까지 버려졌습니다.
-                        // 이제는 작은 글자(그림 속 휴대폰 화면의 대사 등)도 포함해 최대 14줄을 보충합니다. 점 같은 잡티만 뺍니다.
-                        val sizes = collected.map { it.glyph }.sorted()
-                        val ref = if (sizes.isEmpty()) 0 else sizes[sizes.size / 2]
-                        val pick = missing
-                            .filter { ref == 0 || it.glyph >= ref * 0.3 }
-                            .sortedByDescending { it.glyph.toLong() * it.source.length }
-                            .take(14)
-                            .sortedBy { ready.indexOf(it) } // 위에서 아래 순서 유지
-                        if (pick.isNotEmpty()) mlog("보충 대상 ${pick.size}개: " + pick.joinToString(" | ") { it.source })
-                        if (pick.isNotEmpty()) {
-                            val extra: suspend (Bubble) -> Unit = extra@{ b ->
-                                val placed = snap(b, liveItems)
-                                val dup = duplicateOf(placed)
-                                val old = if (dup >= 0) bubbleItems[dup] else null
-                                val oldLen = old?.let { norm(it.text).length } ?: 0
-                                val newLen = norm(placed.text).length
-                                when {
-                                    old == null -> sink(b)
-                                    !sameText(old.text, placed.text) -> {} // 같은 자리에 다른 번역: 먼저 것을 둡니다
-                                    norm(old.text) == norm(placed.text) && near(old.box, placed.box, 1.0) -> {} // 같은 번역: 그대로 둡니다
-                                    oldLen * 10 <= newLen * 12 -> {
-                                        // 같은 대사가 엉뚱한 자리에 먼저 붙었던 것: 글자 인식 위치에 다시 붙입니다.
-                                        // 단, 새 자리에 다른 번역이 이미 있으면 지우지 않습니다. (지웠다가 새 것도 못 붙이면 둘 다 사라집니다)
-                                        if (duplicateOf(placed, except = dup) >= 0) { mlog("보충 교체 취소 '${placed.text}'"); return@extra }
-                                        removeBubbleAt(dup)
-                                        if (collected.remove(old)) count--
-                                        sink(b)
+                    // Never hide an unverified neighbouring line by merely expanding a translated box.
+                    // Reconcile every OCR candidate, including short lines, in bounded batches.
+                    val candidates = ready.orEmpty()
+                    recovering = true
+                    try {
+                        for (pass in 0 until 2) {
+                            val pending = candidates.filterNot(::covered)
+                            if (pending.isEmpty()) break
+                            mlog("COVERAGE pass=${pass + 1} pending=${pending.size} total=${candidates.size}")
+                            for (batch in pending.chunked(if (pass == 0) 8 else 3)) {
+                                val pick = batch.filterNot(::covered)
+                                if (pick.isEmpty()) continue
+                                try {
+                                    if (label == "오프라인(Gemma 4)" && local != null) {
+                                        local.translate(pick, sink)
+                                    } else {
+                                        engine.translate(shot, crop, { pick }, Tier.STRONG, sink,
+                                            hybridOnly = true, maxTries = 3, hints = pick)
                                     }
-                                    else -> {
-                                        // 이미 붙은 긴 번역이 이 부분(예: 큰 글씨 それで十分 = 그걸로 충분해)까지 포함하고 있음:
-                                        // 짧은 번역으로 바꾸지 않고, 긴 번역의 상자를 이 원문까지 덮도록 넓힙니다.
-                                        val grown = Rect(old.box).apply { union(placed.box) }
-                                        val a1 = old.box.width().toLong() * old.box.height()
-                                        val a2 = placed.box.width().toLong() * placed.box.height()
-                                        if (grown.width().toLong() * grown.height() <= 2.5 * (a1 + a2)) {
-                                            val wider = old.copy(box = grown, glyph = minOf(old.glyph, placed.glyph))
-                                            removeBubbleAt(dup)
-                                            runCatching { addBubble(wider) }
-                                            val at = collected.indexOf(old)
-                                            if (at >= 0) collected[at] = wider
-                                        }
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: Stale) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    mlog("COVERAGE recovery failed ${e.javaClass.simpleName}")
+                                }
+                                if (label != "오프라인(Gemma 4)" && local != null && pass == 1) {
+                                    val remaining = pick.filterNot(::covered)
+                                    if (remaining.isNotEmpty()) {
+                                        try { local.translate(remaining, sink) }
+                                        catch (e: CancellationException) { throw e }
+                                        catch (e: Exception) { mlog("COVERAGE local fallback failed ${e.javaClass.simpleName}") }
                                     }
                                 }
                             }
-                            try {
-                                engine.translate(shot, crop, { pick }, Tier.STRONG, extra, hybridOnly = true, maxTries = 3, hints = pick)
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (e: Stale) {
-                                throw e
-                            } catch (e: Exception) {
-                                // 보충 번역이 안 되어도 이미 번역한 부분은 그대로 둡니다.
-                            }
                         }
-                    }
+                    } finally { recovering = false }
+                    val unresolved = candidates.count { !covered(it) }
+                    mlog("COVERAGE total=${candidates.size} unresolved=$unresolved")
                     if (oldBubbles.isNotEmpty()) {
                         // 새 결과에 없는 옛 말풍선만 지웁니다.
                         bubbleItems.indices.filter { bubbleItems[it] in oldBubbles }.sortedDescending().forEach { removeBubbleAt(it) }
@@ -776,14 +744,15 @@ class OverlayService : Service() {
                     }
                     done = now
                     staleCount = 0
-                    if (collected.isNotEmpty()) {
+                    if (collected.isNotEmpty() && unresolved == 0) {
                         cache.addFirst(Cached(lang, mode, shot.width, shot.height, now, collected.toList()))
                         while (cache.size > 6) cache.removeLast()
                     }
                     toast("$label · ${if (scene.isEmpty()) "" else "$scene · "}말풍선 ${count}개 · ${(SystemClock.elapsedRealtime() - started) / 100 / 10.0}초" +
                         "\n글자 인식 ${if (ocrMs < 0) "-" else "${ocrMs / 100 / 10.0}초"} · 첫 말풍선 ${if (firstMs < 0) "-" else "${firstMs / 100 / 10.0}초"}" +
                         // 앞 모델이 실패해 다음 모델로 넘어갔다면 그 이유를 보여줍니다. (429=한도, 503=서버 혼잡, 시간초과 등)
-                        (if (trail.contains("→")) "\n시도: $trail" else ""))
+                        (if (trail.contains("→")) "\n시도: $trail" else "") +
+                        (if (unresolved > 0) "\n미확인 OCR 영역 ${unresolved}개 · 길게 눌러 다시 번역" else ""))
                 } catch (e: Stale) {
                     staleCount++
                     if (staleCount >= 2) toast("화면이 멈추면 새 장면을 번역해요")
