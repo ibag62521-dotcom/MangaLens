@@ -1,6 +1,10 @@
 #!/bin/bash
 # 에뮬레이터에서 실제 만화 사이트를 열고, 앱으로 번역한 화면과 진단 로그를 모읍니다.
 set +x # Do not print API keys, settings or raw page text.
+if [ "${E2E_LIVE_REQUIRED:-0}" = 1 ] && [ -z "${GEMINI_KEY:-}" ]; then
+  echo "Live translation requires a configured test secret; mock mode is forbidden." >&2
+  exit 2
+fi
 OUT=e2e-out
 mkdir -p $OUT
 PKG=com.example.mangalens
@@ -85,7 +89,7 @@ fi
 
 # 2) 실제 만화 사이트들에서 확인합니다.
 n=0
-printf 'site\turl\tmode\tocr_events\toverlay_adds\tstale_events\terrors\tassessment\tcoverage_checks\tunresolved_ocr_regions\n' > "$OUT/site-summary.tsv"
+printf 'site\turl\tmode\tocr_events\toverlay_adds\tstale_events\terrors\tassessment\tcoverage_checks\tunresolved_ocr_regions\tvision_tiles\treal_model_successes\n' > "$OUT/site-summary.tsv"
 for URL in $URL; do
   n=$((n+1))
   adb shell am start -a android.intent.action.VIEW -d "$URL" com.android.chrome
@@ -122,11 +126,14 @@ for URL in $URL; do
   mode=mock; [ -n "$GEMINI_KEY" ] && mode=live
   checks=$(grep -c 'COVERAGE total=' "$log" || true)
   unresolved=$(sed -n 's/.*COVERAGE total=[0-9]* unresolved=\([0-9]*\).*/\1/p' "$log" | awk '{s+=$1} END {print s+0}')
+  vision=$(grep -c "VISION_TILE index=" "$log" || true)
+  successes=$(grep -c "시도: .*✓" "$log" || true)
   assessment=needs_visual_review
   [ "$adds" -eq 0 ] && assessment=no_overlay_observed
   [ "$checks" -eq 0 ] && assessment=no_coverage_check
   [ "$unresolved" -gt 0 ] && assessment=unresolved_ocr_candidates
-  printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$n" "$URL" "$mode" "$ocr" "$adds" "$stale" "$errors" "$assessment" "$checks" "$unresolved" >> "$OUT/site-summary.tsv"
+  if [ "$mode" = live ] && [ "$successes" -eq 0 ]; then assessment=no_real_model_success; fi
+  printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$n" "$URL" "$mode" "$ocr" "$adds" "$stale" "$errors" "$assessment" "$checks" "$unresolved" "$vision" "$successes" >> "$OUT/site-summary.tsv"
 done
 
 # 3) 버튼 메뉴와 다시 번역(같은 번역은 그대로 두기)을 눌러서 확인합니다.
@@ -158,3 +165,7 @@ fi
 adb logcat -d -v time -s MangaLens:I AndroidRuntime:E > $OUT/log.txt
 adb logcat -d -v time | grep -v -E "chatty|Finsky|GoogleApi" | tail -3000 > $OUT/all.txt
 ls -la $OUT
+if [ "${E2E_LIVE_REQUIRED:-0}" = 1 ]; then
+  # This is an operational gate, not a human-verified translation accuracy score.
+  awk -F "\t" 'NR>1 {n++; if ($3!="live" || $5<1 || $7>0 || $9<2 || $10>0 || $12<1) bad++} END {if (!n || bad) exit 1}' "$OUT/site-summary.tsv" || exit 3
+fi
