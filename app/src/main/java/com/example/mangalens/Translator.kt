@@ -161,7 +161,7 @@ class MangaTranslator {
 
     /** 지금 시도해 볼 수 있는 모델·키가 하나라도 있는지(키가 있고 막히지 않았는지) */
     fun hasUsable() = allSlots().isNotEmpty()
-    fun hasVisionUsable() = allSlots().any { it.c.provider == "gemini" && (blockedUntil[it.id] ?: 0L) <= SystemClock.elapsedRealtime() }
+    fun hasVisionUsable() = allSlots().any { it.c.provider == "gemini" && usable(it.c, it.k) && (blockedUntil[it.id] ?: 0L) <= SystemClock.elapsedRealtime() }
 
     /** 모든 모델·키가 한도에 걸렸을 때, 가장 빨리 풀리는 시각 */
     fun nextAvailable(): Long =
@@ -170,7 +170,7 @@ class MangaTranslator {
     /** 자동 점검(에뮬레이터) 전용: 번역 서버 없이 글자 인식·배치·표시 과정만 확인합니다. 앱 화면에서는 켤 수 없습니다. */
     var mock = false
 
-    suspend fun translate(bitmap: Bitmap, crop: Rect, itemsOf: suspend () -> List<OcrItem>, tier: Tier, onBubble: suspend (Bubble) -> Unit, hybridOnly: Boolean = false, maxTries: Int = 99, hints: List<OcrItem>? = null) {
+    suspend fun translate(bitmap: Bitmap, crop: Rect, itemsOf: suspend () -> List<OcrItem>, tier: Tier, onBubble: suspend (Bubble) -> Unit, hybridOnly: Boolean = false, maxTries: Int = 99, hints: List<OcrItem>? = null, visionOnly: Boolean = false) {
         if (mock) {
             val syll = "가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허"
             itemsOf().forEachIndexed { i, it ->
@@ -210,6 +210,7 @@ class MangaTranslator {
         val ordered = slots.sortedBy { if (it.id == lastSlot) 0 else 1 }
         for (s in ordered) {
             val c = s.c
+            if (visionOnly && c.provider != "gemini") continue
             if (!usable(c, s.k)) continue
             if ((blockedUntil[s.id] ?: 0L) > SystemClock.elapsedRealtime()) continue
             val key = keys[c.provider]?.getOrNull(s.k).orEmpty()
@@ -357,11 +358,11 @@ class MangaTranslator {
 
     private fun encodeNow(bitmap: Bitmap, crop: Rect): String {
         val region = Bitmap.createBitmap(bitmap, crop.left, crop.top, crop.width(), crop.height())
-        val ratio = 1152f / maxOf(region.width, region.height)
+        val ratio = 2200f / maxOf(region.width, region.height)
         val sent = if (ratio < 1f) Bitmap.createScaledBitmap(
             region, (region.width * ratio).toInt(), (region.height * ratio).toInt(), true
         ) else region
-        val jpeg = ByteArrayOutputStream().also { sent.compress(Bitmap.CompressFormat.JPEG, 78, it) }
+        val jpeg = ByteArrayOutputStream().also { sent.compress(Bitmap.CompressFormat.JPEG, 94, it) }
         if (sent !== region) sent.recycle()
         if (region !== bitmap) region.recycle()
         return Base64.encodeToString(jpeg.toByteArray(), Base64.NO_WRAP)
@@ -401,10 +402,10 @@ class MangaTranslator {
 
             What to translate: every speech bubble, thought bubble and narration box that is part of the artwork.
             Do not skip any text: large or stylized lettering, text with furigana beside it, tiny text, a single word,
-            and text partly overlapping the artwork must all be translated. Before answering, scan the page once more
+            and text partly overlapping the artwork must all be translated. Also translate readable sound effects, signs, handwritten notes, and small labels inside the artwork. Do not guess text clipped at the image edge; keep fully visible dialogue. Before answering, scan the page once more
             (all panels, every corner) and make sure no bubble is missing.
             What to ignore: furigana (tiny kana beside kanji), the status bar, browser/app menus and buttons, page numbers,
-            Korean text, and sound effects that carry no meaning.
+            Korean text, and meaningless decorative marks without readable text.
 
             Quality rules:
             - Read the whole page first. Decide who is speaking to whom (age, gender, closeness) and use a consistent speech level.
@@ -443,8 +444,8 @@ class MangaTranslator {
             - One item per speech bubble. If a sentence continues into the next bubble, still output a separate item for each bubble
               (split the Korean at a natural point) and never list OCR lines from two different bubbles in one "i".
             - Stylized lettering drawn directly on the artwork with no bubble (inner monologue, narration, large calligraphic words such as
-              なんて狡い or 人間なの？) must be translated too. Only skip pure sound effects.
-            - Never output the same sentence twice.
+              なんて狡い or 人間なの？) must be translated too. Translate readable sound effects as well; skip only unreadable decorative marks.
+            - Do not duplicate a region. Identical text in two different locations must be output twice, once per location.
 
             Output only a JSON array. Each item has these keys:
             "i": only if OCR lines are listed above: array of the OCR line numbers that make up this bubble (use the image to decide which lines belong together), or [] if none match
@@ -481,7 +482,7 @@ class MangaTranslator {
                 http.connectTimeout = 6000
                 // 응답이 없는 모델을 오래 기다리지 않고 다음 모델로 넘어갑니다. (이미 받은 말풍선은 유지)
                 // 첫 응답까지 오래 걸리는 모델(서버 혼잡)은 기다리지 않고 다음 모델로 넘어갑니다. 실측에서 20초를 기다려도 응답이 없는 경우가 많았습니다.
-                http.readTimeout = 12000
+                http.readTimeout = 35000
                 http.doOutput = true
                 http.setRequestProperty("Content-Type", "application/json")
                 http.setRequestProperty("x-goog-api-key", apiKey)
@@ -509,7 +510,7 @@ class MangaTranslator {
                     for (obj in extractor.feed(text)) {
                         mlog("RAW ${c.model} $obj")
                         for (bubble in parseMany(obj, bitmap, crop)) {
-                            if (emitted.any { overlapsMostly(it, bubble) }) continue
+                            if (emitted.any { overlapsMostly(it, bubble) && it.text.trim() == bubble.text.trim() }) continue
                             // 일본어가 남아 있는 번역은 보여주지 않습니다. (빠진 곳으로 잡혀 보충 번역이 다시 합니다)
                             if (lang == "ja" && hasSourceScript(bubble.text)) continue
                             emitted.add(bubble)
@@ -542,7 +543,7 @@ class MangaTranslator {
         val item = runCatching { JSONObject(raw) }.getOrNull() ?: return emptyList()
         val ko = item.optString("t").ifEmpty { item.optString("ko") }.trim()
         // 원문에 비해 번역이 지나치게 짧으면 내용을 빠뜨린 오역일 가능성이 높아 버립니다. (보충 번역이 다시 합니다)
-        if (tooShort(item.optString("s"), ko)) return emptyList()
+        if (ko.isBlank() || (lang == "ja" && hasSourceScript(ko))) return emptyList()
         val ids = item.optJSONArray("i")
         val known = hints
         if (ko.isNotEmpty() && ids != null && known != null) {
@@ -578,7 +579,7 @@ class MangaTranslator {
         if (lang != "ja") return false
         val s = src.count { it.isLetterOrDigit() }
         val k = ko.count { it.isLetterOrDigit() }
-        return s >= 8 && k < s * 0.45
+        return s >= 8 && k == 0
     }
 
     private fun charScore(item: OcrItem, s: String): Double {
