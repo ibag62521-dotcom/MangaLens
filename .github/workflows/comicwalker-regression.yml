@@ -1,0 +1,64 @@
+name: MangaLens ComicWalker regression
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/comicwalker-regression.yml', 'app/src/main/java/com/example/mangalens/OcrScanner.kt', 'app/src/main/java/com/example/mangalens/OverlayService.kt']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: comicwalker-regression
+  cancel-in-progress: true
+jobs:
+  sites:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: 17}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: "9.4.1"}
+      - run: bash -n e2e/run.sh
+      - run: gradle assembleDebug -Pabi=x86_64
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Run public episode candidates on Android
+        uses: reactivecircus/android-emulator-runner@v2
+        env:
+          GEMINI_KEY: ${{ secrets.MANGALENS_TEST_GEMINI_KEY }}
+          E2E_MOCK: '1'
+          E2E_MODE: auto
+          E2E_PAGES: '6'
+          E2E_URL: >-
+            https://comic-walker.com/detail/KC_021692_S/episodes/KC_0216920000200021_E?episodeType=first
+        with:
+          api-level: 33
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          cores: 4
+          ram-size: 4096M
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          script: bash e2e/run.sh
+      - name: Publish diagnostic counters only
+        if: always()
+        run: |
+          if [ -f e2e-out/site-summary.tsv ]; then
+            echo 'Raw OCR and manga screenshots are not published. Counts are diagnostic, not proof of translation accuracy or page access.' >> "$GITHUB_STEP_SUMMARY"
+            echo '~~~' >> "$GITHUB_STEP_SUMMARY"
+            cat e2e-out/site-summary.tsv >> "$GITHUB_STEP_SUMMARY"
+            echo '~~~' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'No site diagnostics were generated.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: comicwalker-regression-counters
+          path: e2e-out/site-summary.tsv
+          if-no-files-found: warn
