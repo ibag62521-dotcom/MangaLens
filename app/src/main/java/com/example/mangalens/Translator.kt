@@ -161,6 +161,7 @@ class MangaTranslator {
 
     /** 지금 시도해 볼 수 있는 모델·키가 하나라도 있는지(키가 있고 막히지 않았는지) */
     fun hasUsable() = allSlots().isNotEmpty()
+    fun hasVisionUsable() = allSlots().any { it.c.provider == "gemini" && (blockedUntil[it.id] ?: 0L) <= SystemClock.elapsedRealtime() }
 
     /** 모든 모델·키가 한도에 걸렸을 때, 가장 빨리 풀리는 시각 */
     fun nextAvailable(): Long =
@@ -362,7 +363,7 @@ class MangaTranslator {
         ) else region
         val jpeg = ByteArrayOutputStream().also { sent.compress(Bitmap.CompressFormat.JPEG, 78, it) }
         if (sent !== region) sent.recycle()
-        region.recycle()
+        if (region !== bitmap) region.recycle()
         return Base64.encodeToString(jpeg.toByteArray(), Base64.NO_WRAP)
     }
 

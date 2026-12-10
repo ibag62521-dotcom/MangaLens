@@ -108,7 +108,7 @@ class OverlayService : Service() {
     private fun duplicateOf(b: Bubble, except: Int = -1): Int = bubbleItems.indices.firstOrNull { i ->
         val it = bubbleItems[i]
         // 아주 짧은 대사("흔들", "어?")는 같은 말이 여러 번 나올 수 있어 바로 붙어 있을 때만 중복으로 봅니다.
-        i != except && ((sameText(it.text, b.text) && near(it.box, b.box, if (norm(b.text).length < 4) 1.0 else 2.5)) || heavyOverlap(it.box, b.box))
+        i != except && ((sameText(it.text, b.text) && near(it.box, b.box, 0.35)) || heavyOverlap(it.box, b.box))
     } ?: -1
     private fun removeBubbleAt(i: Int) {
         runCatching { wm.removeView(bubbleViews[i]) }
@@ -125,7 +125,7 @@ class OverlayService : Service() {
     private var frameCheckedAt = 0L
 
     // 이미 번역한 페이지는 저장해 두었다가, 다시 보면 요청 없이 바로 보여줍니다.
-    private class Cached(val lang: String, val sig: IntArray, val bubbles: List<Bubble>)
+    private class Cached(val lang: String, val mode: String, val width: Int, val height: Int, val sig: IntArray, val bubbles: List<Bubble>)
     private val cache = ArrayDeque<Cached>()
     private var paused = false
 
@@ -503,8 +503,8 @@ class OverlayService : Service() {
                 // 페이지가 넘어가면 대부분의 칸이 바뀝니다. 고해상도 로딩 같은 작은 변화는 같은 페이지로 봅니다.
                 // 페이지를 넘기면 보통 절반 넘는 칸이 바뀝니다. 광고·로딩·안내 칩 같은 작은 변화로 번역을 지우지 않도록 25%를 기준으로 합니다.
                 val ratio = done?.let { changeRatio(it, now, shot.width, shot.height) }
-                val fresh = ratio == null || ratio > 0.25f
-                if (!fresh) done = now
+                // Keep the last translated frame as the anchor: small scrolls accumulate.
+                val fresh = ratio == null || ratio > 0.12f
                 // 화면이 넘어가면 이전 번역을 바로 지웁니다.
                 if (fresh && bubbleViews.isNotEmpty() && oldBubbles.isEmpty()) {
                     mlog("CLEAR 화면 바뀜 ${"%.2f".format(ratio ?: 1f)} 말풍선 ${bubbleViews.size}개")
@@ -519,7 +519,7 @@ class OverlayService : Service() {
                 val crop = cropRect(shot)
 
                 // 1) 이미 번역한 페이지면 요청 없이 바로 보여줍니다.
-                val hit = cache.firstOrNull { it.lang == lang && !changed(it.sig, now, shot.width, shot.height, 0.03f) }
+                val hit = cache.firstOrNull { it.lang == lang && it.mode == mode && it.width == shot.width && it.height == shot.height && !changed(it.sig, now, shot.width, shot.height, 0.015f) }
                 if (hit != null && !force) {
                     hit.bubbles.forEach { runCatching { addBubble(it) } }
                     done = now
@@ -536,6 +536,7 @@ class OverlayService : Service() {
                     // 번역하는 동안 페이지가 넘어가면, 기다리지 않고 바로 이 번역을 멈추고 새 페이지로 넘어갑니다.
                     val watcher = launch {
                         var checked: Bitmap? = null
+                        var changedFrames = 0
                         while (true) {
                             delay(350)
                             val latest = frame ?: continue
@@ -543,7 +544,8 @@ class OverlayService : Service() {
                             checked = latest
                             val sig = withContext(Dispatchers.Default) { signature(latest) }
                             val r = changeRatio(now, sig, shot.width, shot.height)
-                            if (staleCount < 2 && r > 0.25f) { mlog("STALE 번역 중 화면 바뀜 ${"%.2f".format(r)}"); throw Stale() }
+                            changedFrames = if (r > 0.18f) changedFrames + 1 else 0
+                            if (changedFrames >= 2) { mlog("STALE 번역 중 화면 바뀜 ${"%.2f".format(r)}"); throw Stale() }
                         }
                     }
                   try {
@@ -597,7 +599,7 @@ class OverlayService : Service() {
                         items = ocrJob.await()
                         // 빠른 인식에서 글자가 없으면 정밀 인식 결과까지 보고 판단합니다. (작은 글씨만 있는 장면)
                         if (items != null && items.isEmpty()) items = fullJob.await()
-                        if (items != null && items.isEmpty() && !forced) {
+                        if (items != null && items.isEmpty() && !forced && (useOffline || !engine.hasVisionUsable())) {
                             done = now
                             toast("글자를 찾지 못해 건너뛰었어요 · 요청 없음\n(버튼을 길게 누르면 강제로 번역해요)")
                             return@coroutineScope
@@ -775,7 +777,7 @@ class OverlayService : Service() {
                     done = now
                     staleCount = 0
                     if (collected.isNotEmpty()) {
-                        cache.addFirst(Cached(lang, now, collected.toList()))
+                        cache.addFirst(Cached(lang, mode, shot.width, shot.height, now, collected.toList()))
                         while (cache.size > 6) cache.removeLast()
                     }
                     toast("$label · ${if (scene.isEmpty()) "" else "$scene · "}말풍선 ${count}개 · ${(SystemClock.elapsedRealtime() - started) / 100 / 10.0}초" +
@@ -784,7 +786,7 @@ class OverlayService : Service() {
                         (if (trail.contains("→")) "\n시도: $trail" else ""))
                 } catch (e: Stale) {
                     staleCount++
-                    if (staleCount >= 2) toast("화면이 계속 바뀌는 것으로 보여 변화 감지를 잠시 끕니다")
+                    if (staleCount >= 2) toast("화면이 멈추면 새 장면을 번역해요")
                     clearOverlay()
                     done = null
                     nextRequest = SystemClock.elapsedRealtime() + 1000

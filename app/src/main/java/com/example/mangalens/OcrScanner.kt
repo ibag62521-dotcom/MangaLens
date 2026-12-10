@@ -43,7 +43,7 @@ class OcrScanner(private val lang: String) {
             val huge = recognize(region, 0.5f, 0)
             merge(small, large + huge.filter { it.glyph >= 40 })
         } finally {
-            region.recycle()
+            if (region !== bitmap) region.recycle()
         }
         val lines = raw.map { OcrLine(Rect(it.box).apply { offset(crop.left, crop.top) }, it.text) }
         return group(lines).mapNotNull { members ->
@@ -64,11 +64,6 @@ class OcrScanner(private val lang: String) {
             box.inset(-pad, -pad)
             box.intersect(0, 0, bitmap.width, bitmap.height)
             OcrItem(source, furigana, box, glyph, vertical, backgroundOf(bitmap, box))
-        }.let { found ->
-            // 본문을 못 읽고 후리가나만 따로 남은 것(가나 1~3자, 주변 글자보다 훨씬 작음)은 대사가 아니므로 뺍니다.
-            val sizes = found.map { it.glyph }.sorted()
-            val median = if (sizes.isEmpty()) 0 else sizes[sizes.size / 2]
-            found.filterNot { lang == "ja" && kanaOnly(it.source) && it.source.length <= 3 && it.glyph < median * 0.55f }
         }.sortedWith(compareBy({ it.box.top / maxOf(120, it.glyph * 4) }, { -it.box.right })) // 위에서 아래, 같은 높이에선 오른쪽에서 왼쪽
     }
 
