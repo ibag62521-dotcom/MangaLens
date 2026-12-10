@@ -97,12 +97,13 @@ private fun normalizedSource(text: String): String =
         .filter { it.isLetterOrDigit() }.lowercase()
 
 /** 원문에서 OCR 줄을 찾습니다. 긴 줄은 제한된 인식 오류를 허용합니다. */
-fun sourceMatches(read: String, ocr: String): Boolean {
+fun sourceMatches(read: String, ocr: String, allowRecognitionErrors: Boolean = false): Boolean {
     val text = normalizedSource(read)
     val line = normalizedSource(ocr)
     if (line.isEmpty() || text.isEmpty()) return false
     if (line in text) return true
     // 짧은 감탄사나 의성어는 한 글자만 달라도 다른 말로 봅니다.
+    if (!allowRecognitionErrors) return false
     val tolerance = line.length / 5
     if (tolerance == 0 || line.length - text.length > tolerance) return false
     // 시작 위치가 다른 문자열을 허용하되, 글자의 순서까지 확인합니다.

@@ -884,7 +884,8 @@ class OverlayService : Service() {
         if (items.isNullOrEmpty()) return b
         val area = Rect(b.box).apply { inset(-b.box.width() / 10, -b.box.height() / 10) }
         val near = items.filter {
-            area.contains(it.box.centerX(), it.box.centerY()) && sourceMatches(b.source, it.source)
+            area.contains(it.box.centerX(), it.box.centerY()) &&
+                sourceMatches(b.source, it.source, allowRecognitionErrors = true)
         }
         if (near.isEmpty()) return b
         // 이웃한 다른 말풍선의 글자까지 합쳐져 상자가 커지지 않게, 모델이 가리킨 곳과 가장 많이 겹치는 한 덩어리만 씁니다.

@@ -472,6 +472,8 @@ class MangaTranslator {
             - Never write a kanji word with its Korean hanja reading when it is an ordinary word: translate the MEANING.
               人 → 사람 (NOT 인), この人/あの人 → 이 사람/그 사람, 子 → 아이/애 (NOT 자), 方 → 쪽/분, 奴 → 녀석, 前 → 앞/전,
               大人 → 어른 (NOT 대인), 一人 → 혼자/한 명. Only proper nouns (names) are transliterated.
+            - Check informal negative contractions character by character. 「戻りたくねー」 means “돌아가기 싫어”,
+              while 「戻りたいね」 means “돌아가고 싶네”. Pay extra attention to short endings and preserve their polarity.
             - Double negatives keep their meaning: 〜ないやつじゃない = "〜 안 할 사람이 아니다" (= they WOULD do it).
               e.g. あそこで謝りに行かないやつじゃないもの => "거기서 사과하러 안 갈 애가 아니잖아" (NOT "저기에 가지 않는걸").
             - When one sentence runs across bubbles (だってあんたは / あそこで…じゃないもの), translate it as ONE Korean sentence
@@ -631,7 +633,7 @@ class MangaTranslator {
             (0 until ids.length()).mapNotNull { known.getOrNull(ids.optInt(it) - 1) }.distinct()
         val nearby = known.filter {
             val box = Rect(it.box).apply { inset(-it.glyph, -it.glyph) }
-            Rect.intersects(box, modelBubble.box) && sourceMatches(source, it.source)
+            Rect.intersects(box, modelBubble.box) && sourceMatches(source, it.source, allowRecognitionErrors = true)
         }
         // 번호가 잘못됐거나 같은 말이 옆 컷에도 있으면 원문과 위치를 함께 대조합니다.
         val picked = numbered.filter { it in nearby }.ifEmpty { nearby }
