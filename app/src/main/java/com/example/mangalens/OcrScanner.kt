@@ -87,7 +87,7 @@ class OcrScanner(private val lang: String) {
     }
 
     /** 한 장의 그림을 배율 scale로 키워 읽고, 원래 좌표(세로로 dy만큼 내려간 위치)로 되돌립니다. */
-    private suspend fun recognize(src: Bitmap, scale: Float, dy: Int): List<OcrLine> {
+    private suspend fun recognize(src: Bitmap, scale: Float, dy: Int, dx: Int = 0): List<OcrLine> {
         val input = if (kotlin.math.abs(scale - 1f) > 0.01f) Bitmap.createScaledBitmap(src, (src.width * scale).toInt(), (src.height * scale).toInt(), true) else src
         try {
             val result = recognizer.process(InputImage.fromBitmap(input, 0)).await()
@@ -95,7 +95,7 @@ class OcrScanner(private val lang: String) {
             return result.textBlocks.flatMap { it.lines }.mapNotNull { line ->
                 val b = line.boundingBox ?: return@mapNotNull null
                 if (line.text.isBlank()) return@mapNotNull null
-                OcrLine(Rect((b.left / k).toInt(), (b.top / k).toInt() + dy, (b.right / k).toInt(), (b.bottom / k).toInt() + dy), line.text)
+                OcrLine(Rect((b.left / k).toInt() + dx, (b.top / k).toInt() + dy, (b.right / k).toInt() + dx, (b.bottom / k).toInt() + dy), line.text)
             }
         } finally {
             if (input !== src) input.recycle()
@@ -142,7 +142,7 @@ class OcrScanner(private val lang: String) {
             else -> 2
         }
         val cuts = cutRows(region, n)
-        val pad = region.width / 30 // 자른 자리 양쪽으로 조금 겹쳐 읽습니다
+        val pad = maxOf(24, region.width / 10) // 세로 대사가 잘리지 않도록 충분히 겹쳐 읽습니다
         val out = mutableListOf<OcrLine>()
         for (i in 0 until n) {
             val top = (cuts[i] - pad).coerceAtLeast(0)
@@ -151,8 +151,22 @@ class OcrScanner(private val lang: String) {
             val tile = Bitmap.createBitmap(region, 0, top, region.width, bottom - top)
             try {
                 out += recognize(tile, minOf(2f, 2200f / tile.width), top)
+                // 좁은 세로쓰기, 작은 대사: 좌우를 겹쳐 자르고 더 크게 확대합니다.
+                if (lang == "ja" && tile.width >= 160) {
+                    val mid = tile.width / 2
+                    val overlap = maxOf(24, tile.width / 8)
+                    for ((left, right) in listOf(0 to minOf(tile.width, mid + overlap), maxOf(0, mid - overlap) to tile.width)) {
+                        val part = Bitmap.createBitmap(tile, left, 0, right - left, tile.height)
+                        try {
+                            val scale = minOf(3f, 2200f / maxOf(part.width, part.height))
+                            out += recognize(part, scale, top, left)
+                        } finally {
+                            if (part !== tile) part.recycle()
+                        }
+                    }
+                }
             } finally {
-                tile.recycle()
+                if (tile !== region) tile.recycle()
             }
         }
         return out
@@ -200,12 +214,12 @@ class OcrScanner(private val lang: String) {
             val piece = kept.indexOfFirst { k -> collinear(k, l) && staggered(k, l) }
             when {
                 piece >= 0 -> kept[piece] = stitch(kept[piece], l)
-                kept.any { k -> overlap(k.box, l.box) * 10 >= minOf(area(k.box), area(l.box)) * 6 } -> {}
+                kept.any { k -> collinear(k, l) && overlap(k.box, l.box) * 10 >= minOf(area(k.box), area(l.box)) * 7 } -> {}
                 else -> kept += l
             }
         }
         for (w in whole) {
-            if (kept.none { k -> overlap(k.box, w.box) * 10 >= minOf(area(k.box), area(w.box)) * 3 }) kept += w
+            if (kept.none { k -> collinear(k, w) && overlap(k.box, w.box) * 10 >= minOf(area(k.box), area(w.box)) * 7 }) kept += w
         }
         return kept
     }
