@@ -1,6 +1,6 @@
 #!/bin/bash
 # 에뮬레이터에서 실제 만화 사이트를 열고, 앱으로 번역한 화면과 진단 로그를 모읍니다.
-set -x
+set +x # Do not print API keys, settings or raw page text.
 OUT=e2e-out
 mkdir -p $OUT
 PKG=com.example.mangalens
@@ -85,6 +85,7 @@ fi
 
 # 2) 실제 만화 사이트들에서 확인합니다.
 n=0
+printf 'site\turl\tmode\tocr_events\toverlay_adds\tstale_events\terrors\tassessment\n' > "$OUT/site-summary.tsv"
 for URL in $URL; do
   n=$((n+1))
   adb shell am start -a android.intent.action.VIEW -d "$URL" com.android.chrome
@@ -97,13 +98,14 @@ for URL in $URL; do
     *pocket.shonenmagazine*) tap_text "タテ読み" || adb shell input tap 830 1770; sleep 6 ;;
   esac
   start_app
+  adb logcat -c
   sleep 60
   dismiss
   shot "site${n}-p1-translated"
   for i in $(seq 2 $PAGES); do
     case "$URL" in
       *pocket.shonenmagazine*) adb shell input swipe 540 1700 540 700 600 ;;
-      *) adb shell input tap 80 1300 ;;   # 오른쪽→왼쪽으로 읽는 만화 뷰어: 왼쪽을 누르면 다음 페이지
+      *) if [ "$i" = 2 ]; then adb shell input tap 80 1300; else adb shell input swipe 540 1700 540 700 600; fi ;;
     esac
     sleep 8
     shot "site${n}-p${i}-a-original"
@@ -111,6 +113,15 @@ for URL in $URL; do
     dismiss
     shot "site${n}-p${i}-b-translated"
   done
+  adb logcat -d -v brief -s MangaLens:I AndroidRuntime:E > "$OUT/site${n}-log.txt"
+  log="$OUT/site${n}-log.txt"
+  ocr=$(grep -c "OCR(정밀)" "$log" || true)
+  adds=$(grep -c "ADD " "$log" || true)
+  stale=$(grep -c "STALE " "$log" || true)
+  errors=$(grep -Ec "AndroidRuntime|내부 오류|번역 실패|글자 인식 실패|표시 오류" "$log" || true)
+  mode=mock; [ -n "$GEMINI_KEY" ] && mode=live
+  assessment=needs_visual_review; [ "$adds" -eq 0 ] && assessment=no_overlay_observed
+  printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$n" "$URL" "$mode" "$ocr" "$adds" "$stale" "$errors" "$assessment" >> "$OUT/site-summary.tsv"
 done
 
 # 3) 버튼 메뉴와 다시 번역(같은 번역은 그대로 두기)을 눌러서 확인합니다.
