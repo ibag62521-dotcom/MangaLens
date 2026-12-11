@@ -81,6 +81,9 @@ class OverlayService : Service() {
     private class Cached(val key: String, val width: Int, val height: Int, val sig: IntArray, val bubbles: List<Bubble>)
     private val cache = ArrayDeque<Cached>()
     private var paused = false
+    // 다시 물어봤지만 만화 글자가 아니었던 줄(사이트 로고·메뉴 등). 다음 페이지에서 또 묻지 않습니다.
+    private val notComic = LinkedHashSet<String>()
+    private fun norm(s: String) = s.filter { it.isLetterOrDigit() }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -267,10 +270,21 @@ class OverlayService : Service() {
         }
     }
 
-    /** 다른 스레드에서 도는 번역 요청을, 이 코루틴이 취소되면(페이지가 넘어가면) 바로 끊습니다. */
-    private suspend fun <T> blocking(block: () -> T): T = withContext(Dispatchers.IO) {
-        val h = coroutineContext.job.invokeOnCompletion { if (it != null) engine.cancel() }
-        try { block() } catch (e: InterruptedException) { throw CancellationException("cancelled") } finally { h.dispose() }
+    /**
+     * 다른 스레드에서 도는 번역 요청. 이 코루틴이 취소되면(페이지가 넘어가면) 그 요청만 바로 끊습니다.
+     * 결과는 예외까지 Result로 돌려줘서, 요청 실패가 화면 전체 작업을 깨뜨리지 않게 합니다.
+     */
+    private suspend fun <T> blocking(block: (Call) -> T): Result<T> = coroutineScope {
+        val call = Call()
+        val guard = launch { try { awaitCancellation() } finally { call.cancel() } }
+        try {
+            withContext(Dispatchers.IO) {
+                try { Result.success(block(call)) }
+                catch (e: InterruptedException) { throw CancellationException("cancelled") }
+                catch (e: CancellationException) { throw e }
+                catch (e: Exception) { Result.failure(e) }
+            }
+        } finally { guard.cancel() }
     }
 
     private fun encode(shot: Bitmap, area: Rect, zoom: Boolean = false): String {
@@ -350,11 +364,12 @@ class OverlayService : Service() {
             } catch (e: Exception) { toast("표시 오류: ${e.javaClass.simpleName} ${e.message}") }
         }
 
-        suspend fun stream(call: ((Found) -> Unit) -> Unit) {
+        // 결과가 하나 도착할 때마다 바로 화면에 올립니다. 요청 오류는 기다렸다가 여기서 다시 던집니다.
+        suspend fun stream(request: (Call, (Found) -> Unit) -> Unit) {
             val ch = Channel<Found>(Channel.UNLIMITED)
-            val job = async(Dispatchers.IO) { try { blocking { call { ch.trySend(it) } } } finally { ch.close() } }
+            val job = async { try { blocking { c -> request(c) { ch.trySend(it) } } } finally { ch.close() } }
             for (f in ch) show(f)
-            job.await()
+            job.await().getOrThrow()
         }
 
         try {
@@ -375,20 +390,29 @@ class OverlayService : Service() {
                     label = "오프라인(Gemma 4)"
                 }
                 else -> {
-                    stream { emit -> engine.page(Picture(encode(shot, crop), crop.toBox()), emit) }
+                    stream { c, emit -> engine.pageSplit(crop.toBox(), { encode(shot, it.toRect()) }, emit, c) }
                     label = "Gemini ${engine.lastModel.removePrefix("gemini-")}"
                     val trail = engine.lastTrail
-                    // 놓친 글자: 기기가 읽었는데 번역 상자가 덮지 않은 원문 줄
-                    val missed = board.uncovered(ocr.await(), lang)
-                    if (missed.isNotEmpty()) {
+                    // 놓친 글자: 기기가 읽었는데 번역 상자가 덮지 않은 원문 줄.
+                    // 만화 밖(사이트 메뉴·제목·날짜·배너)의 글자는 모델이 일부러 뺀 것이라 다시 묻지 않습니다:
+                    //  ① 번역 상자들이 있는 만화 영역 밖의 줄은 빼고  ② 전에 다시 물었는데도 번역할 게 아니었던 줄은 기억해 둡니다.
+                    val all = ocr.await()
+                    val zone = board.shown.map { it.box }.reduceOrNull { a, b -> a.union(b) }?.grow(shot.width / 12, shot.height / 14)
+                    val missed = board.uncovered(all, lang).filter { l ->
+                        (zone == null || zone.contains(l.box.cx, l.box.cy)) && norm(l.text) !in notComic
+                    }
+                    if (missed.isNotEmpty() && engine.waitMs() == 0L) {
                         mlog("MISSED ${missed.size}줄: " + missed.joinToString(" | ") { it.text })
                         val regions = Board.regions(missed, crop.toBox())
                         val before = count
                         try {
-                            stream { emit -> engine.recover(regions.map { Picture(encode(shot, it.toRect(), zoom = true), it) }, emit) }
+                            stream { c, emit -> engine.recover(regions.map { Picture(encode(shot, it.toRect(), zoom = true), it) }, emit, c) }
                         } catch (e: ApiException) { mlog("RECOVER 실패 ${e.code} ${e.message}") }
                         recovered = count - before
                         mlog("RECOVER 영역 ${regions.size}곳 → ${recovered}개 추가")
+                        // 다시 봤는데도 덮이지 않은 줄은 만화 글자가 아니었던 것(로고·메뉴 등)으로 기억합니다.
+                        board.uncovered(missed, lang).forEach { notComic.add(norm(it.text)) }
+                        while (notComic.size > 300) notComic.remove(notComic.first())
                     }
                     if (trail.contains("→")) label += "\n시도: $trail"
                 }
@@ -467,7 +491,6 @@ class OverlayService : Service() {
     override fun onDestroy() {
         running = false
         scope.cancel()
-        engine.cancel()
         if (projection != null) stopCapture()
         handler.removeCallbacks(hideChip)
         chip?.let { runCatching { wm.removeView(it) } }

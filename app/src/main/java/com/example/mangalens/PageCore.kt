@@ -42,6 +42,13 @@ data class Line(val box: Box, val text: String)
 
 class ApiException(val code: Int, message: String) : Exception(message)
 
+/** 요청 하나. 다른 스레드에서 cancel()을 부르면 그 요청만 바로 끊깁니다. (페이지가 넘어갔을 때) */
+class Call {
+    @Volatile var http: HttpURLConnection? = null
+    val cancelled = AtomicBoolean(false)
+    fun cancel() { cancelled.set(true); runCatching { http?.disconnect() } }
+}
+
 fun hasJapanese(s: String) = s.any { it in '぀'..'ヿ' || it in '一'..'鿿' }
 
 /**
@@ -73,11 +80,7 @@ class GeminiPages(private val log: (String) -> Unit = {}) {
     private var lastSlot = ""
     val notices = ArrayDeque<String>()
 
-    @Volatile private var live: HttpURLConnection? = null
-    private val cancelled = AtomicBoolean(false)
 
-    /** 다른 스레드에서 불러, 진행 중인 요청을 바로 끊습니다. (페이지가 넘어갔을 때) */
-    fun cancel() { cancelled.set(true); runCatching { live?.disconnect() } }
 
     private fun models(): List<String> = when (mode) {
         "quality" -> listOf("gemini-3.8-flash", "gemini-3.6-flash", "gemini-3-flash-preview", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite")
@@ -96,27 +99,26 @@ class GeminiPages(private val log: (String) -> Unit = {}) {
     }
 
     /** 페이지 전체 번역 (그림 한 장) */
-    fun page(pic: Picture, onFound: (Found) -> Unit) = run(listOf(pic), pagePrompt(1), onFound)
+    fun page(pic: Picture, onFound: (Found) -> Unit, call: Call = Call()) = run(listOf(pic), pagePrompt(1), onFound, call)
 
     /**
      * 세로로 긴 화면은 위·아래 두 장(조금씩 겹치게)으로 나눠 한 요청에 보냅니다.
      * 모델은 그림 한 장을 정해진 크기로 줄여서 보기 때문에, 나눠 보내면 작은 글씨가 두 배 크게 보여 놓치는 글자가 줄어듭니다.
      * cut(area)는 화면의 그 부분을 JPEG(base64)로 만들어 주는 함수입니다.
      */
-    fun pageSplit(area: Box, cut: (Box) -> String, onFound: (Found) -> Unit) {
-        if (area.h < area.w * 1.3) return page(Picture(cut(area), area), onFound)
+    fun pageSplit(area: Box, cut: (Box) -> String, onFound: (Found) -> Unit, call: Call = Call()) {
+        if (area.h < area.w * 1.3) return page(Picture(cut(area), area), onFound, call)
         val overlap = area.h / 10
         val mid = area.t + area.h / 2
         val top = Box(area.l, area.t, area.r, mid + overlap / 2)
         val bottom = Box(area.l, mid - overlap / 2, area.r, area.b)
-        run(listOf(Picture(cut(top), top), Picture(cut(bottom), bottom)), pagePrompt(2), onFound)
+        run(listOf(Picture(cut(top), top), Picture(cut(bottom), bottom)), pagePrompt(2), onFound, call)
     }
 
     /** 놓친 글자가 있는 부분만 확대해 다시 번역 (여러 조각을 한 번에) */
-    fun recover(pics: List<Picture>, onFound: (Found) -> Unit) = run(pics, recoverPrompt(pics.size), onFound)
+    fun recover(pics: List<Picture>, onFound: (Found) -> Unit, call: Call = Call()) = run(pics, recoverPrompt(pics.size), onFound, call)
 
-    private fun run(pics: List<Picture>, prompt: String, onFound: (Found) -> Unit) {
-        cancelled.set(false)
+    private fun run(pics: List<Picture>, prompt: String, onFound: (Found) -> Unit, call: Call) {
         if (keys.isEmpty()) throw ApiException(401, "Gemini API 키를 앱에 입력해 주세요")
         val trail = mutableListOf<String>()
         // 키 하나의 모델을 순서대로 쓰고, 다 막히면 다음 키로 넘어갑니다. 막힌 모델은 풀릴 때까지 건너뜁니다.
@@ -124,7 +126,7 @@ class GeminiPages(private val log: (String) -> Unit = {}) {
         var net = false
         var tried = 0
         for ((model, k) in slots) {
-            if (cancelled.get()) throw InterruptedException()
+            if (call.cancelled.get()) throw InterruptedException()
             if (model in missing || k in bad) continue
             val id = "$model#$k"
             if ((blocked[id] ?: 0L) > now()) continue
@@ -133,7 +135,7 @@ class GeminiPages(private val log: (String) -> Unit = {}) {
             tried++
             var got = 0
             try {
-                request(model, keys[k], pics, prompt) { got++; onFound(it) }
+                request(model, keys[k], pics, prompt, call) { got++; onFound(it) }
                 lastModel = model
                 lastSlot = id
                 trail.add("$short ✓")
@@ -153,7 +155,7 @@ class GeminiPages(private val log: (String) -> Unit = {}) {
                     else -> blocked[id] = now() + 120_000L
                 }
             } catch (e: java.io.IOException) {
-                if (cancelled.get()) throw InterruptedException()
+                if (call.cancelled.get()) throw InterruptedException()
                 log("네트워크 $short ${e.javaClass.simpleName} ${e.message}")
                 if (got > 0) { // 일부라도 받았으면 거기까지 씁니다.
                     lastModel = model; trail.add("$short 일부"); lastTrail = trail.joinToString(" → "); return
@@ -175,7 +177,7 @@ class GeminiPages(private val log: (String) -> Unit = {}) {
         return java.time.Duration.between(t, t.toLocalDate().plusDays(1).atStartOfDay(zone)).toMillis() + 60_000L
     }
 
-    private fun request(model: String, key: String, pics: List<Picture>, prompt: String, emit: (Found) -> Unit) {
+    private fun request(model: String, key: String, pics: List<Picture>, prompt: String, call: Call, emit: (Found) -> Unit) {
         val parts = JSONArray()
         pics.forEachIndexed { i, p ->
             if (pics.size > 1) parts.put(JSONObject().put("text", "Image ${i + 1}:"))
@@ -190,14 +192,14 @@ class GeminiPages(private val log: (String) -> Unit = {}) {
         val body = JSONObject().put("contents", JSONArray().put(JSONObject().put("parts", parts))).put("generationConfig", config)
 
         val http = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:streamGenerateContent?alt=sse").openConnection() as HttpURLConnection
-        live = http
+        call.http = http
         val first = AtomicBoolean(false)
         // 첫 응답이 16초 안에 안 오면 끊고 다음 모델로 넘어갑니다. (혼잡한 모델은 30초 넘게 아무것도 안 보내기도 합니다)
         val watchdog = Thread {
             try { Thread.sleep(16_000); if (!first.get()) { log("$model 첫 응답 16초 넘음"); runCatching { http.disconnect() } } } catch (_: InterruptedException) {}
         }.apply { isDaemon = true; start() }
         try {
-            if (cancelled.get()) throw InterruptedException()
+            if (call.cancelled.get()) throw InterruptedException()
             http.requestMethod = "POST"
             http.connectTimeout = 8000
             http.readTimeout = 30000
@@ -210,9 +212,9 @@ class GeminiPages(private val log: (String) -> Unit = {}) {
                 val err = http.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
                 val msg = runCatching { JSONObject(err).getJSONObject("error").optString("message") }.getOrDefault(err.take(200))
                 // 이 모델이 모르는 설정이면 빼고 다시 보냅니다.
-                if (code == 400 && msg.contains("thinking", true) && model !in noThinking) { noThinking.add(model); return request(model, key, pics, prompt, emit) }
-                if (code == 400 && (msg.contains("media", true) || msg.contains("resolution", true)) && model !in noMedia) { noMedia.add(model); return request(model, key, pics, prompt, emit) }
-                if (code == 400 && msg.contains("schema", true) && model !in noSchema) { noSchema.add(model); return request(model, key, pics, prompt, emit) }
+                if (code == 400 && msg.contains("thinking", true) && model !in noThinking) { noThinking.add(model); return request(model, key, pics, prompt, call, emit) }
+                if (code == 400 && (msg.contains("media", true) || msg.contains("resolution", true)) && model !in noMedia) { noMedia.add(model); return request(model, key, pics, prompt, call, emit) }
+                if (code == 400 && msg.contains("schema", true) && model !in noSchema) { noSchema.add(model); return request(model, key, pics, prompt, call, emit) }
                 throw ApiException(code, msg)
             }
             val objects = ObjectStream()
@@ -236,10 +238,12 @@ class GeminiPages(private val log: (String) -> Unit = {}) {
                     }
                 }
             }
+            // 끊긴 요청은(페이지가 넘어감) 받다 만 결과를 성공으로 치지 않습니다.
+            if (call.cancelled.get()) throw InterruptedException()
             if (count == 0 && !Regex("\\[\\s*]").containsMatchIn(raw)) log("결과 없음 $model: ${raw.take(300)}")
         } finally {
             watchdog.interrupt()
-            live = null
+            call.http = null
             runCatching { http.disconnect() }
         }
     }
