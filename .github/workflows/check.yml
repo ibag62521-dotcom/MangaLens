@@ -1,0 +1,17 @@
+name: Compile check (branches)
+on:
+  push:
+    branches: [rebuild]
+permissions:
+  contents: read
+jobs:
+  c:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "9.4.1" }
+      - run: gradle assembleDebug -Pabi=x86_64 --console=plain 2>&1 | grep -E "^e:|error|FAIL|BUILD" | head -60
+      - run: test -f app/build/outputs/apk/debug/*.apk || ls app/build/outputs/apk/*/ 
