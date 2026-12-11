@@ -85,12 +85,14 @@ if [ -d e2e-pages ]; then
     dismiss
     shot "local-$p-b-translated"
   done
+  adb logcat -d -v time -s MangaLens:I AndroidRuntime:E > "$OUT/local-log.txt"
 fi
 
 # 2) 실제 만화 사이트들에서 확인합니다.
 n=0
 printf 'site\turl\tmode\tocr_events\toverlay_adds\tstale_events\terrors\tassessment\tcoverage_checks\tunresolved_ocr_regions\tvision_tiles\treal_model_successes\n' > "$OUT/site-summary.tsv"
 for URL in $URL; do
+  [ "$URL" = none ] && continue
   n=$((n+1))
   adb shell am start -a android.intent.action.VIEW -d "$URL" com.android.chrome
   sleep 20

@@ -707,60 +707,39 @@ class OverlayService : Service() {
                     try {
                         // A detector cannot recover text that it never detected. Independently inspect
                         // overlapping high-resolution regions, even when full-page OCR reported zero.
-                        if (!useOffline && mode != "fast" && engine.hasVisionUsable()) {
+                        // 요청 수를 아낍니다: 무료 한도는 분당 몇 번뿐이라, 페이지마다 요청을 여러 번 보내면 2~3페이지 만에 한도에 걸려
+                        // 느려지고 가벼운 모델로 밀려납니다. ① 빠진 줄을 한 번에 묶어 보충하고 ② 그래도 남은 줄이 있는 쪽 절반만
+                        // 확대해서 다시 봅니다. (본 번역이 다 덮었으면 추가 요청은 없습니다)
+                        var pending = candidates.filterNot(::covered)
+                        if (pending.isNotEmpty()) {
+                            mlog("COVERAGE pass=1 pending=${pending.size} total=${candidates.size}: " + pending.joinToString(" | ") { it.source })
+                            val pick = pending.sortedByDescending { it.glyph.toLong() * it.source.length }.take(16).sortedBy { candidates.indexOf(it) }
+                            try {
+                                if (label == "오프라인(Gemma 4)" && local != null) local.translate(pick, sink)
+                                else engine.translate(shot, crop, { pick }, Tier.STRONG, sink, hybridOnly = true, maxTries = 2, hints = pick)
+                            } catch (e: CancellationException) { throw e } catch (e: Stale) { throw e } catch (e: Exception) {
+                                mlog("COVERAGE recovery failed ${e.javaClass.simpleName}")
+                            }
+                            pending = candidates.filterNot(::covered)
+                        }
+                        if (pending.isNotEmpty() && !useOffline && engine.hasVisionUsable()) {
                             val tiles = if (crop.height() >= crop.width()) {
-                                val mid = crop.centerY()
-                                val pad = crop.height() / 8
-                                listOf(Rect(crop.left, crop.top, crop.right, mid + pad),
-                                    Rect(crop.left, mid - pad, crop.right, crop.bottom))
+                                val mid = crop.centerY(); val pad = crop.height() / 10
+                                listOf(Rect(crop.left, crop.top, crop.right, mid + pad), Rect(crop.left, mid - pad, crop.right, crop.bottom))
                             } else {
-                                val mid = crop.centerX()
-                                val pad = crop.width() / 8
-                                listOf(Rect(crop.left, crop.top, mid + pad, crop.bottom),
-                                    Rect(mid - pad, crop.top, crop.right, crop.bottom))
+                                val mid = crop.centerX(); val pad = crop.width() / 10
+                                listOf(Rect(crop.left, crop.top, mid + pad, crop.bottom), Rect(mid - pad, crop.top, crop.right, crop.bottom))
                             }
                             for ((index, tile) in tiles.withIndex()) {
-                                if (!engine.hasVisionUsable()) break
+                                val here = pending.filter { tile.contains(it.box.centerX(), it.box.centerY()) && !covered(it) }
+                                if (here.isEmpty() || !engine.hasVisionUsable()) continue
                                 val before = collected.size
                                 try {
-                                    engine.translate(shot, tile, { emptyList() }, Tier.STRONG, sink,
-                                        maxTries = 2, visionOnly = true)
-                                    mlog("VISION_TILE index=${index + 1} added=${collected.size - before}")
-                                } catch (e: CancellationException) {
-                                    throw e
-                                } catch (e: Exception) {
+                                    // 확대한 절반 화면 + 그 안에서 아직 번역되지 않은 줄을 힌트로 줍니다.
+                                    engine.translate(shot, tile, { here }, Tier.STRONG, sink, maxTries = 2, hints = here)
+                                    mlog("VISION_TILE index=${index + 1} hints=${here.size} added=${collected.size - before}")
+                                } catch (e: CancellationException) { throw e } catch (e: Stale) { throw e } catch (e: Exception) {
                                     mlog("VISION_TILE failed ${e.javaClass.simpleName}")
-                                }
-                            }
-                        }
-                        for (pass in 0 until 2) {
-                            val pending = candidates.filterNot(::covered)
-                            if (pending.isEmpty()) break
-                            mlog("COVERAGE pass=${pass + 1} pending=${pending.size} total=${candidates.size}")
-                            for (batch in pending.chunked(if (pass == 0) 8 else 3)) {
-                                val pick = batch.filterNot(::covered)
-                                if (pick.isEmpty()) continue
-                                try {
-                                    if (label == "오프라인(Gemma 4)" && local != null) {
-                                        local.translate(pick, sink)
-                                    } else {
-                                        engine.translate(shot, crop, { pick }, Tier.STRONG, sink,
-                                            hybridOnly = true, maxTries = 3, hints = pick)
-                                    }
-                                } catch (e: CancellationException) {
-                                    throw e
-                                } catch (e: Stale) {
-                                    throw e
-                                } catch (e: Exception) {
-                                    mlog("COVERAGE recovery failed ${e.javaClass.simpleName}")
-                                }
-                                if (label != "오프라인(Gemma 4)" && local != null && pass == 1) {
-                                    val remaining = pick.filterNot(::covered)
-                                    if (remaining.isNotEmpty()) {
-                                        try { local.translate(remaining, sink) }
-                                        catch (e: CancellationException) { throw e }
-                                        catch (e: Exception) { mlog("COVERAGE local fallback failed ${e.javaClass.simpleName}") }
-                                    }
                                 }
                             }
                         }
