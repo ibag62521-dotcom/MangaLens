@@ -84,19 +84,30 @@ fun main(args: Array<String>) {
         val t0 = System.currentTimeMillis()
         var first = -1L
         say("== ${file.name} ${img.width}x${img.height}")
-        try {
-            engine.page(Picture(jpeg(img, screen), screen)) { f ->
-                if (first < 0) first = System.currentTimeMillis() - t0
-                val ok = board.accept(f, emptyList())
-                say("  ${if (ok != null) "ADD " else "SKIP"} ${f.box} v=${if (f.vertical) 1 else 0} '${f.source.replace("\n", " ")}' → '${f.korean.replace("\n", " ")}'")
+        val pic = Picture(jpeg(img, screen), screen)
+        for (attempt in 1..3) {
+            try {
+                engine.page(pic) { f ->
+                    if (first < 0) first = System.currentTimeMillis() - t0
+                    val ok = board.accept(f, emptyList())
+                    say("  ${if (ok != null) "ADD " else "SKIP"} ${f.box} v=${if (f.vertical) 1 else 0} '${f.source.replace("\n", " ")}' → '${f.korean.replace("\n", " ")}'")
+                }
+                break
+            } catch (e: ApiException) {
+                say("  ERROR ${e.code} ${e.message} (wait ${engine.waitMs()}ms)")
+                // 분당 한도에 걸렸으면 풀릴 때까지 기다렸다가 다시 합니다. (앱도 자동으로 다시 시도합니다)
+                val w = engine.waitMs()
+                if (e.code != 429 || w > 150_000) break
+                Thread.sleep(w + 1000)
+            } catch (e: Exception) {
+                say("  ERROR ${e.javaClass.simpleName} ${e.message}"); break
             }
-        } catch (e: Exception) {
-            say("  ERROR ${e.javaClass.simpleName} ${e.message}")
         }
         val secs = (System.currentTimeMillis() - t0) / 100 / 10.0
         say("  => ${board.shown.size} blocks ${secs}s first=${first}ms ${engine.lastTrail}")
         summary.append("${file.name}\t${board.shown.size}\t$secs\t$first\t${engine.lastModel}\t${engine.lastTrail}\n")
         draw(img, board.shown, File(outDir, file.nameWithoutExtension + "-ko.png"))
+        Thread.sleep(2500)
         Thread.sleep(2500)
     }
     File(outDir, "summary.tsv").writeText(summary.toString())

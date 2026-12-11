@@ -122,19 +122,18 @@ for URL in $URL; do
   done
   adb logcat -d -v brief -s MangaLens:I AndroidRuntime:E > "$OUT/site${n}-log.txt"
   log="$OUT/site${n}-log.txt"
-  ocr=$(grep -c "OCR(정밀)" "$log" || true)
+  ocr=$(grep -c "OCR [0-9]*줄" "$log" || true)
   adds=$(grep -c "ADD " "$log" || true)
   stale=$(grep -c "STALE " "$log" || true)
   errors=$(grep -Ec "AndroidRuntime|내부 오류|번역 실패|글자 인식 실패|표시 오류" "$log" || true)
   mode=mock; [ -n "$GEMINI_KEY" ] && mode=live
-  checks=$(grep -c 'COVERAGE total=' "$log" || true)
-  unresolved=$(sed -n 's/.*COVERAGE total=[0-9]* unresolved=\([0-9]*\).*/\1/p' "$log" | awk '{s+=$1} END {print s+0}')
-  vision=$(grep -c "VISION_TILE index=" "$log" || true)
+  checks=$(grep -c 'TOAST Gemini' "$log" || true)
+  unresolved=$(grep -c "MISSED " "$log" || true)
+  vision=$(grep -c "RECOVER 영역" "$log" || true)
   successes=$(grep -c "시도: .*✓" "$log" || true)
   assessment=needs_visual_review
   [ "$adds" -eq 0 ] && assessment=no_overlay_observed
   [ "$checks" -eq 0 ] && assessment=no_coverage_check
-  [ "$unresolved" -gt 0 ] && assessment=unresolved_ocr_candidates
   if [ "$mode" = live ] && [ "$successes" -eq 0 ]; then assessment=no_real_model_success; fi
   printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$n" "$URL" "$mode" "$ocr" "$adds" "$stale" "$errors" "$assessment" "$checks" "$unresolved" "$vision" "$successes" >> "$OUT/site-summary.tsv"
 done

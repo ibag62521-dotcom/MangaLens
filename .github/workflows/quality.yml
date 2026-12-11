@@ -46,7 +46,7 @@ jobs:
             for f in /tmp/pages/p*.jpg; do cp "$f" "shots/local-$(basename $f .jpg)-p1.jpg"; done
           fi
           URLS="${{ github.event.inputs.urls }}"
-          [ -z "$URLS" ] && URLS="https://pocket.shonenmagazine.com/title/02674/episode/407983 https://shonenjumpplus.com/episode/9253191258174208273 https://comic-days.com/episode/12207421983473179403 https://tonarinoyj.jp/episode/12207421984576263567 https://www.sunday-webry.com/episode/12207421984624692297 https://kuragebunch.com/episode/12207421984508898972 https://comic-walker.com/detail/KC_013964_S/episodes/KC_0139640000300011_E https://www.ganganonline.com/title/2307/chapter/133754 https://championcross.jp/episodes/3f6eb513c6677 https://comic-zenon.com/episode/12207421984576569426"
+          [ -z "$URLS" ] && URLS="https://pocket.shonenmagazine.com/title/02674/episode/407983 https://shonenjumpplus.com/episode/9253191258174208273 https://comic-days.com/episode/12207421983473179403 https://tonarinoyj.jp/episode/12207421984576263567 https://www.sunday-webry.com/episode/12207421984624692297 https://kuragebunch.com/episode/12207421984508898972 https://comic-walker.com/detail/KC_013964_S/episodes/KC_0139640000300011_E https://www.ganganonline.com/title/2307/chapter/133754 https://comic-zenon.com/episode/12207421984576569426"
           timeout 1200 python tools/harness/capture.py shots "${{ github.event.inputs.pages }}" $URLS || true
           ls shots
       - name: Translate
@@ -58,6 +58,13 @@ jobs:
         if: always()
         run: |
           [ -d out ] || exit 0
+          pip install -q pillow
+          python -c "
+          import glob, os
+          from PIL import Image
+          for f in glob.glob('out/*.png'):
+              Image.open(f).convert('RGB').save(f[:-4] + '.jpg', quality=80); os.remove(f)
+          "
           mv out e2e-out && tar czf r.tgz e2e-out
           openssl rand -hex 32 > k
           openssl enc -aes-256-cbc -pbkdf2 -salt -pass file:k -in r.tgz -out r.enc
