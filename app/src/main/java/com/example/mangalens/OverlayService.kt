@@ -220,7 +220,8 @@ class OverlayService : Service() {
                     val now = if (shot === sigFrame && sigCache != null) sigCache!! else
                         withContext(Dispatchers.Default) { signature(shot) }.also { sigFrame = shot; sigCache = it }
                     // 화면이 꺼졌거나 거의 검은 화면이면(절전) 아무것도 하지 않고 기다립니다.
-                    if (now.average() < 6) { previous = now; continue }
+                    // 한 가지 색으로 꽉 찬 화면(로딩 중 흰 화면, 꺼진 화면)도 번역하거나 번역을 지우지 않고 기다립니다.
+                    if (now.average() < 6 || blank(now)) { previous = now; continue }
                     val moving = previous?.let { changed(it, now, shot.width, shot.height) } ?: true
                     previous = now
                     // 마지막으로 번역한 화면과 12% 넘게 다르면 새 장면입니다. (스크롤이 조금씩 쌓여도 잡힙니다)
@@ -593,6 +594,14 @@ class OverlayService : Service() {
 
     /** 바뀐 칸의 비율. 앱이 띄운 것(말풍선·버튼·메뉴·안내 칩)은 물론, 그 바로 옆 칸도 뺍니다.
      *  (화면을 줄여 비교하면 말풍선의 흰색이 옆 칸까지 번져, 말풍선이 많을 때 '페이지가 넘어갔다'고 오판해 번역을 지우곤 했습니다) */
+    /** 화면 거의 전체가 한 가지 밝기인지 (상태 표시줄 줄은 뺍니다) */
+    private fun blank(sig: IntArray): Boolean {
+        val body = sig.copyOfRange(COLS * 2, sig.size)
+        val mean = body.average()
+        val spread = body.count { abs(it - mean) > 18 }
+        return spread * 50 < body.size // 2% 미만의 칸만 다름
+    }
+
     private fun changeRatio(a: IntArray, b: IntArray, width: Int, height: Int): Float {
         val mx = width / COLS * 2
         val my = height / ROWS * 2
