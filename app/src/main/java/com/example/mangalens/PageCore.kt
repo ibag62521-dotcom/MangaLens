@@ -420,7 +420,8 @@ class Board(private val screen: Box) {
         val free = lines.filter { l -> hasSource(l.text) && shown.none { it.box.contains(l.box.cx, l.box.cy) } }
         val src = chars(f.source)
         if (src.length >= 2) {
-            val near = f.box.grow(maxOf(f.box.w, f.box.h) / 2 + 20)
+            // 모델 위치가 말풍선 하나 크기만큼 어긋나는 일도 있어서, 원문이 충분히 길면(4자 이상) 넓게 찾습니다.
+            val near = if (src.length >= 4) f.box.grow(maxOf(f.box.w, f.box.h) + 60) else f.box.grow(maxOf(f.box.w, f.box.h) / 2 + 20)
             val match = free.filter { near.contains(it.box.cx, it.box.cy) && chars(it.text).length >= 1 && score(it.text, f.source) >= 0.6 }
             val got = match.sumOf { chars(it.text).length }
             if (match.isNotEmpty() && got * 2 >= src.length) {
