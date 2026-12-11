@@ -228,7 +228,7 @@ class OverlayService : Service() {
                     val ratio = done?.let { changeRatio(it, now, shot.width, shot.height) }
                     val fresh = ratio == null || ratio > 0.12f
                     if (fresh && bubbleViews.isNotEmpty() && !force) {
-                        mlog("CLEAR 화면 바뀜 ${"%.2f".format(ratio ?: 1f)} 말풍선 ${bubbleViews.size}개")
+                        mlog("CLEAR 화면 바뀜 ${"%.2f".format(ratio ?: 1f)} 말풍선 ${bubbleViews.size}개 밝기 ${done?.average()?.toInt()}→${now.average().toInt()} frame=${System.identityHashCode(shot)}")
                         clearOverlay()
                         done = null; stable = 0
                         continue
