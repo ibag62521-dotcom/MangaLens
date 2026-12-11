@@ -6,6 +6,7 @@ on:
       urls: { description: "사이트 주소들 (공백 구분)", required: false, default: "" }
       pages: { description: "사이트마다 페이지 수", required: false, default: "4" }
       mode: { description: "auto / quality", required: false, default: "auto" }
+      split: { description: "위아래 두 장으로 나눠 보내기 (1/0)", required: false, default: "1" }
       gemini_key: { description: "테스트용 Gemini 키", required: false, default: "" }
       assets_key: { description: "원본 스크린샷 묶음 열쇠", required: false, default: "" }
 permissions:
@@ -50,7 +51,7 @@ jobs:
           timeout 1200 python tools/harness/capture.py shots "${{ github.event.inputs.pages }}" $URLS || true
           ls shots
       - name: Translate
-        env: { MODE: "${{ github.event.inputs.mode }}" }
+        env: { MODE: "${{ github.event.inputs.mode }}", SPLIT: "${{ github.event.inputs.split }}" }
         run: |
           java -cp h.jar:json.jar MainKt shots out 2>&1 | grep -v "RAW " | sed -E 's/AIza[0-9A-Za-z_-]+|AQ\.[0-9A-Za-z_.-]+/KEY/g'
           cp shots/* out/

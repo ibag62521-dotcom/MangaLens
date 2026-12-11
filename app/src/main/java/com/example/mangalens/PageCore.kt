@@ -95,8 +95,22 @@ class GeminiPages(private val log: (String) -> Unit = {}) {
         return (times.min() - t).coerceAtLeast(0)
     }
 
-    /** 페이지 전체 번역 */
-    fun page(pic: Picture, onFound: (Found) -> Unit) = run(listOf(pic), pagePrompt(), onFound)
+    /** 페이지 전체 번역 (그림 한 장) */
+    fun page(pic: Picture, onFound: (Found) -> Unit) = run(listOf(pic), pagePrompt(1), onFound)
+
+    /**
+     * 세로로 긴 화면은 위·아래 두 장(조금씩 겹치게)으로 나눠 한 요청에 보냅니다.
+     * 모델은 그림 한 장을 정해진 크기로 줄여서 보기 때문에, 나눠 보내면 작은 글씨가 두 배 크게 보여 놓치는 글자가 줄어듭니다.
+     * cut(area)는 화면의 그 부분을 JPEG(base64)로 만들어 주는 함수입니다.
+     */
+    fun pageSplit(area: Box, cut: (Box) -> String, onFound: (Found) -> Unit) {
+        if (area.h < area.w * 1.3) return page(Picture(cut(area), area), onFound)
+        val overlap = area.h / 10
+        val mid = area.t + area.h / 2
+        val top = Box(area.l, area.t, area.r, mid + overlap / 2)
+        val bottom = Box(area.l, mid - overlap / 2, area.r, area.b)
+        run(listOf(Picture(cut(top), top), Picture(cut(bottom), bottom)), pagePrompt(2), onFound)
+    }
 
     /** 놓친 글자가 있는 부분만 확대해 다시 번역 (여러 조각을 한 번에) */
     fun recover(pics: List<Picture>, onFound: (Found) -> Unit) = run(pics, recoverPrompt(pics.size), onFound)
@@ -309,8 +323,8 @@ class GeminiPages(private val log: (String) -> Unit = {}) {
         Output [] if there is no text to translate.
     """.trimIndent()
 
-    private fun pagePrompt() = """
-        You are a professional manga translator. This is a phone screenshot of a $source manga or webtoon reader.
+    private fun pagePrompt(n: Int) = """
+        You are a professional manga translator. ${if (n > 1) "Image 1 and Image 2 are the TOP and BOTTOM halves of one phone screenshot (they overlap a little). Treat them as one page; a block in the overlap must be output only once, in the image where it is fully visible." else "This is a phone screenshot of a $source manga or webtoon reader."}
         Find EVERY piece of $source text that belongs to the comic artwork and translate it into Korean.
 
         Include: speech bubbles, thought bubbles, narration boxes, text written directly on the art (monologue, shouts, large
@@ -325,7 +339,7 @@ class GeminiPages(private val log: (String) -> Unit = {}) {
 
         ${rules()}
         ${extras()}
-        ${output(false)}
+        ${output(n > 1)}
     """.trimIndent()
 
     private fun recoverPrompt(n: Int) = """

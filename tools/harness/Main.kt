@@ -84,14 +84,15 @@ fun main(args: Array<String>) {
         val t0 = System.currentTimeMillis()
         var first = -1L
         say("== ${file.name} ${img.width}x${img.height}")
-        val pic = Picture(jpeg(img, screen), screen)
+        val split = System.getenv("SPLIT") == "1"
         for (attempt in 1..3) {
             try {
-                engine.page(pic) { f ->
+                val emit: (Found) -> Unit = { f ->
                     if (first < 0) first = System.currentTimeMillis() - t0
                     val ok = board.accept(f, emptyList())
                     say("  ${if (ok != null) "ADD " else "SKIP"} ${f.box} v=${if (f.vertical) 1 else 0} '${f.source.replace("\n", " ")}' → '${f.korean.replace("\n", " ")}'")
                 }
+                if (split) engine.pageSplit(screen, { jpeg(img, it) }, emit) else engine.page(Picture(jpeg(img, screen), screen), emit)
                 break
             } catch (e: ApiException) {
                 say("  ERROR ${e.code} ${e.message} (wait ${engine.waitMs()}ms)")
