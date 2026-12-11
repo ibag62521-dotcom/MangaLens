@@ -104,8 +104,8 @@ class GeminiPages(private val log: (String) -> Unit = {}) {
         cancelled.set(false)
         if (keys.isEmpty()) throw ApiException(401, "Gemini API 키를 앱에 입력해 주세요")
         val trail = mutableListOf<String>()
+        // 키 하나의 모델을 순서대로 쓰고, 다 막히면 다음 키로 넘어갑니다. 막힌 모델은 풀릴 때까지 건너뜁니다.
         val slots = keys.indices.filter { it !in bad }.flatMap { k -> models().map { it to k } }
-            .sortedBy { if ("${it.first}#${it.second}" == lastSlot) 0 else 1 }
         var net = false
         var tried = 0
         for ((model, k) in slots) {
@@ -232,7 +232,7 @@ class GeminiPages(private val log: (String) -> Unit = {}) {
         val ko = o.optString("t").trim()
         val src = o.optString("s").trim()
         if (ko.isEmpty() || (lang == "ja" && hasJapanese(ko))) return null
-        val b = o.optJSONArray("b") ?: return null
+        val b = o.optJSONArray("box_2d") ?: o.optJSONArray("b") ?: return null
         if (b.length() < 4) return null
         val pic = pics.getOrNull((o.optInt("img", 1) - 1).coerceAtLeast(0)) ?: pics[0]
         val a = pic.area
@@ -280,7 +280,7 @@ class GeminiPages(private val log: (String) -> Unit = {}) {
 
     private fun output(multi: Boolean) = """
         Output ONLY a JSON array, one object per text block, in reading order. Keys:
-        ${if (multi) "\"img\": the image number this block is in,\n        " else ""}"b": [ymin, xmin, ymax, xmax] of the block's original lettering${if (multi) " in that image" else ""}, normalized 0-1000, tight around the letters
+        ${if (multi) "\"img\": the image number this block is in,\n        " else ""}"box_2d": [ymin, xmin, ymax, xmax] bounding box of the block's original lettering${if (multi) " in that image" else ""}, normalized to 0-1000, tight around the letters
         "s": the original text exactly as printed (no furigana)
         "t": the Korean translation
         "v": 1 if the original is written vertically, else 0
@@ -351,13 +351,7 @@ class Board(private val screen: Box) {
         var f = f0.copy(box = f0.box.clip(screen))
         if (f.box.area > screen.area / 5) return null
         if (avoid.any { it.overlap(f.box) * 2 > f.box.area }) return null
-        // 원문 줄 중심이 상자(조금 넓힌) 안에 있으면 그 줄 전체를 덮도록 넓힙니다. 단, 너무 커지면 그대로 둡니다.
-        val reach = f.box.grow(maxOf(f.box.w, f.box.h) / 8)
-        val inside = lines.filter { reach.contains(it.box.cx, it.box.cy) && hasSource(it.text) }
-        if (inside.isNotEmpty()) {
-            val u = inside.fold(f.box) { acc, l -> acc.union(l.box) }
-            if (u.area <= f.box.area * 2.2) f = f.copy(box = u.grow(2).clip(screen))
-        }
+        f = snap(f, lines)
         val clash = shown.firstOrNull { minOf(it.box.area, f.box.area) > 0 && it.box.overlap(f.box) * 10 > minOf(it.box.area, f.box.area) * 4 }
         if (clash != null) return null
         shown.add(f)
@@ -365,6 +359,51 @@ class Board(private val screen: Box) {
     }
 
     private fun hasSource(s: String) = hasJapanese(s) || s.count { it.isLetter() } >= 2
+
+    private fun chars(s: String) = s.filter { it.isLetterOrDigit() }
+
+    /** 줄의 글자 중 원문(source)에도 있는 글자의 비율 */
+    private fun score(line: String, source: String): Double {
+        val a = chars(line)
+        if (a.isEmpty()) return 0.0
+        val pool = chars(source).groupingBy { it }.eachCount().toMutableMap()
+        var hit = 0
+        for (c in a) { val n = pool[c] ?: 0; if (n > 0) { hit++; pool[c] = n - 1 } }
+        return hit.toDouble() / a.length
+    }
+
+    /**
+     * 모델이 준 위치는 수십 px 어긋나기도 합니다. 기기가 읽은 원문 줄 가운데 이 번역의 원문과 글자가 맞는 줄을 근처에서 찾아,
+     * 그 줄들이 원문의 절반 이상을 이루면 상자를 그 줄들의 자리로 옮깁니다. (원문을 정확히 덮습니다)
+     * 맞는 줄이 적으면, 상자 가장자리에 걸친 원문 줄까지 덮도록 조금 넓히기만 합니다.
+     */
+    fun snap(f: Found, lines: List<Line>): Found {
+        if (lines.isEmpty()) return f
+        val free = lines.filter { l -> hasSource(l.text) && shown.none { it.box.contains(l.box.cx, l.box.cy) } }
+        val src = chars(f.source)
+        if (src.length >= 2) {
+            val near = f.box.grow(maxOf(f.box.w, f.box.h) / 2 + 20)
+            val match = free.filter { near.contains(it.box.cx, it.box.cy) && chars(it.text).length >= 1 && score(it.text, f.source) >= 0.6 }
+            val got = match.sumOf { chars(it.text).length }
+            if (match.isNotEmpty() && got * 2 >= src.length) {
+                val u = match.fold(match[0].box) { a, l -> a.union(l.box) }
+                // 맞는 줄이 서로 멀리 흩어져 있으면(다른 말풍선의 같은 글자) 믿지 않습니다.
+                if (u.area <= maxOf(f.box.area * 3, 1L) && u.area > 0) {
+                    val g = match.map { minOf(it.box.w, it.box.h) }.sorted()[match.size / 2]
+                    val vertical = f.vertical || match.count { it.box.h > it.box.w * 1.3 } * 2 > match.size
+                    return f.copy(box = u.grow(maxOf(3, g / 5)).clip(screen), vertical = vertical,
+                        lines = if (vertical) match.size.coerceAtLeast(1) else match.size.coerceAtLeast(1))
+                }
+            }
+        }
+        val reach = f.box.grow(maxOf(f.box.w, f.box.h) / 8)
+        val inside = free.filter { reach.contains(it.box.cx, it.box.cy) }
+        if (inside.isNotEmpty()) {
+            val u = inside.fold(f.box) { acc, l -> acc.union(l.box) }
+            if (u.area <= f.box.area * 2.2) return f.copy(box = u.grow(2).clip(screen))
+        }
+        return f
+    }
 
     /** 기기가 읽었지만 아직 번역 상자가 덮지 않은 원문 줄들 */
     fun uncovered(lines: List<Line>, lang: String): List<Line> = lines.filter { l ->

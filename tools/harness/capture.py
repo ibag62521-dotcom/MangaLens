@@ -21,7 +21,7 @@ with sync_playwright() as p:
             print(f"site{n} load failed {e}", flush=True)
         time.sleep(9)
         # 쿠키·연령 확인·앱 안내 같은 창을 닫아 봅니다.
-        for label in ["同意", "OK", "閉じる", "はい", "18歳以上", "続ける", "読む", "タテ読み"]:
+        for label in ["すべてのCookieを受け入れる", "同意する", "同意", "OK", "閉じる", "はい", "18歳以上", "続ける", "読む", "タテ読み"]:
             try:
                 el = page.get_by_text(label, exact=True).first
                 if el.is_visible(timeout=500): el.click(timeout=1500); time.sleep(1.5)
@@ -38,11 +38,16 @@ with sync_playwright() as p:
                 open(f"{out}/site{n}-p{shot_no}.png", "wb").write(img)
                 print(f"site{n} p{shot_no} {url}", flush=True)
                 last = d
-            # 다음 페이지: 오른쪽→왼쪽 뷰어는 왼쪽을 누르고, 세로 스크롤 뷰어는 아래로 내립니다.
-            try: page.mouse.click(30, 520)
-            except Exception: pass
-            time.sleep(3.5)
-            if digest(page.screenshot()) == d:
-                page.mouse.wheel(0, 760); time.sleep(3.5)
+            # 다음 페이지: 오른쪽→왼쪽 뷰어는 ←키(또는 왼쪽 누르기), 세로 스크롤 뷰어는 아래로 내립니다.
+            moved = False
+            for act in ("key", "tap", "wheel"):
+                try:
+                    if act == "key": page.keyboard.press("ArrowLeft")
+                    elif act == "tap": page.touchscreen.tap(30, 400)
+                    else: page.mouse.wheel(0, 700)
+                except Exception: pass
+                time.sleep(3)
+                if digest(page.screenshot()) != d: moved = True; break
+            if not moved: break
         ctx.close()
     browser.close()
