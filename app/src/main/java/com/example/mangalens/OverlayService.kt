@@ -122,7 +122,7 @@ class OverlayService : Service() {
     @Volatile private var liveItems: List<OcrItem>? = null
     private var startedAt = 0L
     private var lastStaleCheck = 0L
-    private var frameCheckedAt = 0L
+    private var readerAttachedAt = 0L
 
     // 이미 번역한 페이지는 저장해 두었다가, 다시 보면 요청 없이 바로 보여줍니다.
     private class Cached(val lang: String, val mode: String, val width: Int, val height: Int, val sig: IntArray, val bubbles: List<Bubble>)
@@ -271,6 +271,7 @@ class OverlayService : Service() {
     private fun attachReader() {
         val vd = display ?: return mlog("attachReader: display 없음")
         mlog("attachReader")
+        readerAttachedAt = SystemClock.elapsedRealtime()
         val bounds = wm.maximumWindowMetrics.bounds
         val w = bounds.width()
         val h = bounds.height()
@@ -498,8 +499,7 @@ class OverlayService : Service() {
                     mlog("상태: frame=${frame?.let { "${it.width}x${it.height}" }} stable=$stable done=${done != null} paused=$paused bubbles=${bubbleViews.size} next=${nextRequest - beat}")
                 }
                 // 시작 직후 첫 화면이 안 들어오는 경우를 대비합니다. 화면이 안 바뀌면 캡처가 멈춰 있을 수 있어서, 프레임이 없으면 캡처를 다시 연결합니다.
-                if (frame == null && SystemClock.elapsedRealtime() - frameCheckedAt > 1500) {
-                    frameCheckedAt = SystemClock.elapsedRealtime()
+                if (frame == null && SystemClock.elapsedRealtime() - readerAttachedAt > 8000) {
                     runCatching { attachReader() }
                     if (SystemClock.elapsedRealtime() - startedAt > 4000) toast("화면을 가져오는 중이에요…")
                 }
@@ -510,6 +510,13 @@ class OverlayService : Service() {
                     nextRequest = 0L
                     staleCount = 0
                     if (force && bubbleItems.isNotEmpty()) oldBubbles.addAll(bubbleItems) else clearOverlay()
+                }
+                if (MainActivity.isVisible) {
+                    if (bubbleViews.isNotEmpty()) clearOverlay()
+                    previous = null
+                    done = null
+                    stable = 0
+                    continue
                 }
                 val visibleFrame = frame ?: continue
                 // 화면이 그대로면 같은 프레임이므로 다시 계산하지 않습니다. 계산은 UI 스레드 밖에서 합니다.
@@ -544,7 +551,7 @@ class OverlayService : Service() {
                 }
                 val engine = cloud ?: continue
                 val shot = captureOriginal()
-                if (shot == null) {
+                if (shot == null || MainActivity.isVisible) {
                     nextRequest = SystemClock.elapsedRealtime() + 500
                     continue
                 }
@@ -563,6 +570,7 @@ class OverlayService : Service() {
                         var changedFrames = 0
                         while (true) {
                             delay(350)
+                            if (MainActivity.isVisible) throw Stale()
                             val latest = frame ?: continue
                             if (latest === checked || latest === shot) continue
                             checked = latest

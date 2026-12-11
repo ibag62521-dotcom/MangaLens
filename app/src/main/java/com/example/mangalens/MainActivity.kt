@@ -15,6 +15,7 @@ import android.os.Bundle
 import android.provider.Settings
 import android.view.Gravity
 import android.view.View
+import android.view.WindowManager
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.text.InputType
@@ -25,15 +26,32 @@ import android.widget.TextView
 import android.widget.Toast
 
 class MainActivity : Activity() {
+    companion object {
+        // MainActivity와 화면 번역 서비스는 같은 프로세스의 UI 스레드를 사용합니다.
+        private var visibleActivities = 0
+        val isVisible get() = visibleActivities > 0
+    }
+
     private lateinit var p: Palette
     private val prefs by lazy { getSharedPreferences("settings", MODE_PRIVATE) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         actionBar?.hide()
         if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
         // 자동 점검(에뮬레이터 테스트)용: 실행할 때 autostart를 주면 번역 시작을 바로 누른 것처럼 동작합니다.
         if (savedInstanceState == null && intent?.getBooleanExtra("autostart", false) == true) ui.postDelayed({ start() }, 1500)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        visibleActivities++
+    }
+
+    override fun onStop() {
+        visibleActivities--
+        super.onStop()
     }
 
     override fun onResume() {
