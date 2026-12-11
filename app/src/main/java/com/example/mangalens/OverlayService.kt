@@ -325,6 +325,7 @@ class OverlayService : Service() {
         var firstMs = -1L
         var count = 0
         var ocrLines: List<Line> = emptyList()
+        val placed = java.util.IdentityHashMap<Found, Bubble>()
 
         // 번역 중 페이지가 넘어가면(연속 두 화면이 18% 넘게 다름) 바로 멈춥니다.
         val watcher = launch {
@@ -359,9 +360,16 @@ class OverlayService : Service() {
             old.filter { o -> o.box.toBox().overlap(f.box) > 0 }.forEach { o -> bubbleItems.indexOf(o).takeIf { it >= 0 }?.let { removeBubbleAt(it) }; old.remove(o) }
             val ok = board.accept(f, lines(), own)
             if (ok == null) { mlog("SKIP '${f.korean}' ${f.box}"); return }
-            mlog("ADD '${f.korean}' ${ok.box} v=${ok.vertical} (모델 ${f.box})")
+            board.replaced.forEach { r ->
+                placed.remove(r)?.let { b -> bubbleItems.indexOf(b).takeIf { it >= 0 }?.let { removeBubbleAt(it); count-- } }
+                mlog("REPLACE '${r.korean}' → '${ok.korean}'")
+            }
+            board.replaced.clear()
+            mlog("ADD '${f.korean}' ${ok.box} v=${ok.vertical} sure=${ok.sure} (모델 ${f.box})")
             try {
-                addBubble(toBubble(ok, shot))
+                val b = toBubble(ok, shot)
+                placed[ok] = b
+                addBubble(b)
                 count++
                 if (firstMs < 0) firstMs = SystemClock.elapsedRealtime() - started
             } catch (e: Exception) { toast("표시 오류: ${e.javaClass.simpleName} ${e.message}") }

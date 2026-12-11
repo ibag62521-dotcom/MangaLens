@@ -33,7 +33,7 @@ data class Box(val l: Int, val t: Int, val r: Int, val b: Int) {
 class Picture(val jpeg: String, val area: Box)
 
 /** 찾아서 번역한 글 덩어리 하나 (말풍선, 해설 상자, 그림 속 글씨) */
-data class Found(val box: Box, val source: String, val korean: String, val vertical: Boolean, val lines: Int, val brief: Boolean = false) {
+data class Found(val box: Box, val source: String, val korean: String, val vertical: Boolean, val lines: Int, val brief: Boolean = false, val sure: Boolean = false) {
     /** 원문 글자 한 개의 대략적인 크기(px). 번역 글씨 크기를 맞추는 데 씁니다. */
     val glyph get() = ((if (vertical) box.w else box.h) / lines.coerceAtLeast(1)).coerceAtLeast(8)
 }
@@ -415,11 +415,22 @@ class Board(private val screen: Box) {
         if (f.box.area > screen.area / 5) return null
         if (avoid.any { it.overlap(f.box) * 2 > f.box.area }) return null
         f = snap(f, lines)
-        val clash = shown.firstOrNull { minOf(it.box.area, f.box.area) > 0 && it.box.overlap(f.box) * 10 > minOf(it.box.area, f.box.area) * 4 }
-        if (clash != null) return null
+        // 같은 원문이 이미 올라가 있으면(위·아래 그림이 겹치는 부분에서 두 번 온 것) 하나만 둡니다.
+        // 겹치는 상자도 하나만 둡니다. 둘 중 원문 자리가 확인된(sure) 쪽을 남깁니다. 자리가 틀린 상자가 진짜 말풍선 자리를 빼앗지 않게 합니다.
+        val key = chars(f.source)
+        val same = if (key.length >= 2) shown.firstOrNull { chars(it.source) == key && (it.box.overlap(f.box) > 0 || !(it.sure && f.sure)) } else null
+        val clash = same ?: shown.firstOrNull { minOf(it.box.area, f.box.area) > 0 && it.box.overlap(f.box) * 10 > minOf(it.box.area, f.box.area) * 4 }
+        if (clash != null) {
+            if (!(f.sure && !clash.sure)) return null
+            shown.remove(clash)
+            replaced.add(clash)
+        }
         shown.add(f)
         return f
     }
+
+    /** accept()가 더 확실한 결과로 바꾸느라 화면에서 내려야 하는 것들 */
+    val replaced = mutableListOf<Found>()
 
     private fun hasSource(s: String) = hasJapanese(s) || s.count { it.isLetter() } >= 2
 
@@ -453,7 +464,7 @@ class Board(private val screen: Box) {
                 val shift = Box(f.box.l + (head.box.cx - f.box.cx) / 2, f.box.t + (head.box.cy - f.box.cy) / 2, f.box.r + (head.box.cx - f.box.cx) / 2, f.box.b + (head.box.cy - f.box.cy) / 2)
                 val group = free.filter { it === head || shift.contains(it.box.cx, it.box.cy) }
                 val u = group.fold(head.box) { a, l -> a.union(l.box) }
-                if (u.area <= maxOf(f.box.area * 3, 1L)) return f.copy(box = u.grow(4).clip(screen))
+                if (u.area <= maxOf(f.box.area * 3, 1L)) return f.copy(box = u.grow(4).clip(screen), sure = true)
             }
         } else if (src.length >= 2) {
             // 모델 위치가 말풍선 하나 크기만큼 어긋나는 일도 있어서, 원문이 충분히 길면(4자 이상) 넓게 찾습니다.
@@ -466,7 +477,7 @@ class Board(private val screen: Box) {
                 if (u.area <= maxOf(f.box.area * 3, 1L) && u.area > 0) {
                     val g = match.map { minOf(it.box.w, it.box.h) }.sorted()[match.size / 2]
                     val vertical = f.vertical || match.count { it.box.h > it.box.w * 1.3 } * 2 > match.size
-                    return f.copy(box = u.grow(maxOf(3, g / 5)).clip(screen), vertical = vertical,
+                    return f.copy(box = u.grow(maxOf(3, g / 5)).clip(screen), vertical = vertical, sure = true,
                         lines = if (vertical) match.size.coerceAtLeast(1) else match.size.coerceAtLeast(1))
                 }
             }
