@@ -233,7 +233,8 @@ class OverlayService : Service() {
                         continue
                     }
                     stable = if (moving) 0 else stable + 1
-                    if (stable < 1 || !fresh || SystemClock.elapsedRealtime() < nextRequest) continue
+                    // 페이지 그림이 다 그려질 때까지(0.45초 넘게 그대로일 때) 기다립니다. 덜 그려진 화면을 번역하면 요청이 낭비됩니다.
+                    if (stable < 3 || !fresh || SystemClock.elapsedRealtime() < nextRequest) continue
 
                     val key = "$lang/$mode"
                     val hit = cache.firstOrNull { it.key == key && it.width == shot.width && it.height == shot.height && !changed(it.sig, now, shot.width, shot.height, 0.015f) }
@@ -591,17 +592,19 @@ class OverlayService : Service() {
             (if (chip != null) listOf(Rect(0, 0, 100000, dp(110))) else emptyList()))
             .map { Rect(it).apply { inset(-mx, -my) } }
         // 화면이 어두워지는 것(절전 전 화면 흐려짐)은 페이지가 바뀐 게 아닙니다: 두 화면의 평균 밝기를 맞춘 뒤 비교합니다.
-        val ma = a.average().coerceAtLeast(1.0)
-        val mb = b.average().coerceAtLeast(1.0)
-        val k = if (ma > 12 && mb > 12) ma / mb else 1.0
-        var total = 0
-        var different = 0
+        //  (밝기는 앱이 띄운 말풍선 칸을 뺀 나머지에서만 잽니다. 흰 말풍선이 평균을 바꾸면 안 됩니다)
+        val cells = mutableListOf<Int>()
         for (row in 2 until ROWS) for (col in 0 until COLS) {
             val cell = Rect(col * width / COLS, row * height / ROWS, (col + 1) * width / COLS, (row + 1) * height / ROWS)
-            if (ignored.any { Rect.intersects(it, cell) }) continue
-            total++
-            if (abs(a[row * COLS + col] - b[row * COLS + col] * k) > 24) different++
+            if (ignored.none { Rect.intersects(it, cell) }) cells.add(row * COLS + col)
         }
+        if (cells.isEmpty()) return 0f
+        val ma = cells.sumOf { a[it] }.toDouble() / cells.size
+        val mb = cells.sumOf { b[it] }.toDouble() / cells.size
+        // 전체 밝기가 함께 줄어든 경우(흐려짐)만 맞춥니다. 밝기 차이가 작으면 그대로 비교합니다.
+        val k = if (ma > 12 && mb > 12 && mb < ma * 0.85) ma / mb else 1.0
+        val total = cells.size
+        val different = cells.count { abs(a[it] - b[it] * k) > 24 }
         return if (total == 0) 0f else different.toFloat() / total
     }
 
