@@ -233,15 +233,18 @@ class GeminiPages(private val log: (String) -> Unit = {}) {
         val src = o.optString("s").trim()
         if (ko.isEmpty() || (lang == "ja" && hasJapanese(ko))) return null
         val b = o.optJSONArray("box_2d") ?: o.optJSONArray("b") ?: return null
-        if (b.length() < 4) return null
         val pic = pics.getOrNull((o.optInt("img", 1) - 1).coerceAtLeast(0)) ?: pics[0]
         val a = pic.area
         fun x(v: Int) = a.l + (v.coerceIn(0, 1000) * a.w / 1000)
         fun y(v: Int) = a.t + (v.coerceIn(0, 1000) * a.h / 1000)
-        val box = Box(x(b.optInt(1)), y(b.optInt(0)), x(b.optInt(3)), y(b.optInt(2)))
+        fun one(q: JSONArray): Box? = if (q.length() < 4) null else Box(x(q.optInt(1)), y(q.optInt(0)), x(q.optInt(3)), y(q.optInt(2)))
+        // 모델이 줄(세로 줄)마다 상자를 따로 주기도 합니다: [[y,x,y,x],[y,x,y,x]] → 모두 합친 상자
+        val parts = if (b.optJSONArray(0) != null) (0 until b.length()).mapNotNull { b.optJSONArray(it)?.let(::one) } else listOfNotNull(one(b))
+        if (parts.isEmpty()) return null
+        val box = parts.reduce { u, p -> u.union(p) }
         if (box.w < 6 || box.h < 6) return null
         val vertical = lang == "ja" && (o.optInt("v", 0) == 1 || box.h > box.w * 1.5)
-        return Found(box, src, ko, vertical, o.optInt("n", 1).coerceIn(1, 14))
+        return Found(box, src, ko, vertical, o.optInt("n", parts.size).coerceIn(1, 14))
     }
 
     private fun learn(k: String) = k.split(';').forEach { pair ->
