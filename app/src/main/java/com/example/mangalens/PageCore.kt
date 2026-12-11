@@ -243,7 +243,11 @@ class GeminiPages(private val log: (String) -> Unit = {}) {
                     first.set(true)
                     lastLine = line.take(400)
                     val chunk = runCatching { JSONObject(line.substring(5).trim()) }.getOrNull() ?: continue
-                    chunk.optJSONObject("error")?.let { stop = "error ${it.optInt("code")} ${it.optString("message").take(80)}" }
+                    // 서버가 답하는 도중에 오류(503 혼잡 등)를 보내면: 받은 것은 그대로 두고 다음 모델로 나머지를 채웁니다.
+                    chunk.optJSONObject("error")?.let { e ->
+                        log("응답 도중 오류 $model ${e.optInt("code")} (받은 것 ${count}개)")
+                        throw ApiException(e.optInt("code", 503).let { c -> if (c == 0) 503 else c }, e.optString("message"))
+                    }
                     chunk.optJSONObject("promptFeedback")?.optString("blockReason")?.takeIf { it.isNotEmpty() }?.let { stop = it }
                     val cand = chunk.optJSONArray("candidates")?.optJSONObject(0)
                     cand?.optString("finishReason")?.takeIf { it.isNotEmpty() && it != "STOP" && it != "MAX_TOKENS" }?.let { stop = it }
