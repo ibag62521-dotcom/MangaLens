@@ -352,12 +352,29 @@ class OverlayService : Service() {
         return Rect(0, top, shot.width, shot.height - bottom)
     }
 
-    /** 앱 자신이 화면에 띄운 것(떠 있는 버튼, 안내 칩)의 자리: 이 안의 글자는 만화가 아니므로 인식·번역하지 않습니다. */
-    private fun ownRects(): List<Rect> = listOfNotNull(buttonRect(), menuRect(), chip?.let { v ->
-        val p = IntArray(2)
-        v.getLocationOnScreen(p)
-        if (v.width > 0) Rect(p[0], p[1], p[0] + v.width, p[1] + v.height).apply { inset(-dp(6), -dp(6)) } else Rect(0, 0, 100000, dp(110))
-    })
+    /** 잠깐 앱의 창을 가리고, 만화 원본만 담긴 새 프레임을 받습니다. */
+    private suspend fun captureOriginal(): Bitmap? {
+        val before = frame ?: return null
+        val visible = (bubbleViews + listOfNotNull(button, menu, chip))
+            .filter { it.visibility == View.VISIBLE && it.alpha > 0f }
+        if (visible.isEmpty()) return before
+
+        visible.forEach { it.visibility = View.INVISIBLE }
+        return try {
+            withTimeoutOrNull(1500) {
+                // 화면 합성 및 ImageReader 복사가 끝난 프레임을 기다립니다.
+                delay(100)
+                var captured = frame
+                while (captured == null || captured === before) {
+                    delay(30)
+                    captured = frame
+                }
+                captured
+            }
+        } finally {
+            visible.forEach { view -> if (view.isAttachedToWindow) view.visibility = View.VISIBLE }
+        }
+    }
 
     private fun buildNotification(): Notification {
         fun pi(action: String, code: Int) = android.app.PendingIntent.getService(
@@ -494,15 +511,15 @@ class OverlayService : Service() {
                     staleCount = 0
                     if (force && bubbleItems.isNotEmpty()) oldBubbles.addAll(bubbleItems) else clearOverlay()
                 }
-                val shot = frame ?: continue
+                val visibleFrame = frame ?: continue
                 // 화면이 그대로면 같은 프레임이므로 다시 계산하지 않습니다. 계산은 UI 스레드 밖에서 합니다.
-                val now = if (shot === sigFrame && sigCache != null) sigCache!! else
-                    withContext(Dispatchers.Default) { signature(shot) }.also { sigFrame = shot; sigCache = it }
-                val moving = previous?.let { changed(it, now, shot.width, shot.height) } ?: true
+                val now = if (visibleFrame === sigFrame && sigCache != null) sigCache!! else
+                    withContext(Dispatchers.Default) { signature(visibleFrame) }.also { sigFrame = visibleFrame; sigCache = it }
+                val moving = previous?.let { changed(it, now, visibleFrame.width, visibleFrame.height) } ?: true
                 previous = now
                 // 페이지가 넘어가면 대부분의 칸이 바뀝니다. 고해상도 로딩 같은 작은 변화는 같은 페이지로 봅니다.
                 // 페이지를 넘기면 보통 절반 넘는 칸이 바뀝니다. 광고·로딩·안내 칩 같은 작은 변화로 번역을 지우지 않도록 25%를 기준으로 합니다.
-                val ratio = done?.let { changeRatio(it, now, shot.width, shot.height) }
+                val ratio = done?.let { changeRatio(it, now, visibleFrame.width, visibleFrame.height) }
                 // Keep the last translated frame as the anchor: small scrolls accumulate.
                 val fresh = ratio == null || ratio > 0.12f
                 // 화면이 넘어가면 이전 번역을 바로 지웁니다.
@@ -516,10 +533,9 @@ class OverlayService : Service() {
                 stable = if (moving) 0 else stable + 1
                 // 화면이 멈췄고 새 내용일 때만 번역합니다.
                 if (stable < 1 || !fresh || SystemClock.elapsedRealtime() < nextRequest) continue
-                val crop = cropRect(shot)
 
                 // 1) 이미 번역한 페이지면 요청 없이 바로 보여줍니다.
-                val hit = cache.firstOrNull { it.lang == lang && it.mode == mode && it.width == shot.width && it.height == shot.height && !changed(it.sig, now, shot.width, shot.height, 0.015f) }
+                val hit = cache.firstOrNull { it.lang == lang && it.mode == mode && it.width == visibleFrame.width && it.height == visibleFrame.height && !changed(it.sig, now, visibleFrame.width, visibleFrame.height, 0.015f) }
                 if (hit != null && !force) {
                     hit.bubbles.forEach { runCatching { addBubble(it) } }
                     done = now
@@ -527,6 +543,14 @@ class OverlayService : Service() {
                     continue
                 }
                 val engine = cloud ?: continue
+                val shot = captureOriginal()
+                if (shot == null) {
+                    nextRequest = SystemClock.elapsedRealtime() + 500
+                    continue
+                }
+                val crop = cropRect(shot)
+                val originalSignature = if (shot === visibleFrame) now else
+                    withContext(Dispatchers.Default) { signature(shot) }
                 val forced = force
                 force = false
                 nextRequest = SystemClock.elapsedRealtime() + 2000
@@ -543,7 +567,7 @@ class OverlayService : Service() {
                             if (latest === checked || latest === shot) continue
                             checked = latest
                             val sig = withContext(Dispatchers.Default) { signature(latest) }
-                            val r = changeRatio(now, sig, shot.width, shot.height)
+                            val r = changeRatio(originalSignature, sig, shot.width, shot.height)
                             changedFrames = if (r > 0.18f) changedFrames + 1 else 0
                             if (changedFrames >= 2) { mlog("STALE 번역 중 화면 바뀜 ${"%.2f".format(r)}"); throw Stale() }
                         }
@@ -569,10 +593,8 @@ class OverlayService : Service() {
                     // 페이지가 넘어가 이 번역이 취소되면 글자 인식도 같이 멈추도록, 이 번역의 하위 작업으로 둡니다.
                     // 글자 인식을 두 번에 나눕니다: ① 화면 전체를 빠르게 한 번 읽어 바로 번역 요청을 시작하고,
                     // ② 작은 글씨까지 확대해 읽는 정밀 인식은 그동안 뒤에서 돌려, 말풍선 위치 맞추기와 빠진 글자 보충에 씁니다.
-                    val own = ownRects()
                     suspend fun read(quick: Boolean): List<OcrItem>? = try {
                         withContext(Dispatchers.Default) { scanner?.scan(shot, crop, quick) }
-                            ?.filter { o -> own.none { it.contains(o.box.centerX(), o.box.centerY()) && heavyOverlap(it, o.box) } }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
@@ -601,7 +623,7 @@ class OverlayService : Service() {
                         // 빠른 인식에서 글자가 없으면 정밀 인식 결과까지 보고 판단합니다. (작은 글씨만 있는 장면)
                         if (items != null && items.isEmpty()) items = fullJob.await()
                         if (items != null && items.isEmpty() && !forced && (useOffline || !engine.hasVisionUsable())) {
-                            done = now
+                            done = originalSignature
                             toast("글자를 찾지 못해 건너뛰었어요 · 요청 없음\n(버튼을 길게 누르면 강제로 번역해요)")
                             return@coroutineScope
                         }
@@ -633,6 +655,7 @@ class OverlayService : Service() {
                             if (same >= 0) {
                                 // 번역이 같으면 그대로 둡니다. (다시 그리지 않음)
                                 val kept = bubbleItems[same]
+                                bubbleViews[same].visibility = View.VISIBLE
                                 oldBubbles.remove(kept)
                                 collected.add(kept)
                                 count++
@@ -649,8 +672,7 @@ class OverlayService : Service() {
                                 }
                         }
                         // 화면의 상당 부분을 덮는 비정상적으로 큰 상자는 그리지 않습니다.
-                        val tooBig = bubble.box.width().toLong() * bubble.box.height() > 0.18 * shot.width * shot.height ||
-                            ownRects().any { heavyOverlap(it, bubble.box) } // 앱의 안내 칩·버튼 글자를 번역한 것
+                        val tooBig = bubble.box.width().toLong() * bubble.box.height() > 0.18 * shot.width * shot.height
                         var dupAt = if (tooBig) -1 else if (!recovering) duplicateOf(bubble) else bubbleItems.indexOfFirst { existing ->
                             val area = bubble.box.width().toLong() * bubble.box.height()
                             val existingArea = existing.box.width().toLong() * existing.box.height()
@@ -798,10 +820,10 @@ class OverlayService : Service() {
                         bubbleItems.indices.filter { bubbleItems[it] in oldBubbles }.sortedDescending().forEach { removeBubbleAt(it) }
                         oldBubbles.clear()
                     }
-                    done = now
+                    done = originalSignature
                     staleCount = 0
                     if (canCache && collected.isNotEmpty() && unresolved == 0) {
-                        cache.addFirst(Cached(lang, mode, shot.width, shot.height, now, collected.toList()))
+                        cache.addFirst(Cached(lang, mode, shot.width, shot.height, originalSignature, collected.toList()))
                         while (cache.size > 6) cache.removeLast()
                     }
                     toast("$label · ${if (scene.isEmpty()) "" else "$scene · "}말풍선 ${count}개 · ${(SystemClock.elapsedRealtime() - started) / 100 / 10.0}초" +
