@@ -57,7 +57,26 @@ class Call {
     fun cancel() { cancelled.set(true); runCatching { http?.disconnect() } }
 }
 
-fun hasJapanese(s: String) = s.any { it in '぀'..'ヿ' || it in '一'..'鿿' }
+fun isJapanese(c: Char) = c in '\u3040'..'\u30ff' || c in '\u4e00'..'\u9fff'
+fun hasJapanese(s: String) = s.any(::isJapanese)
+
+/**
+ * 모델 번역에 일본어가 조금 섞여 오는 경우를 정리합니다. 예: "진짜로 식겁했어~~っ", "와구리(和栗) 씨".
+ * 예전에는 일본어가 한 글자라도 있으면 그 말풍선을 통째로 버려서, 번역이 다 된 말풍선이 원문 그대로 남았습니다.
+ * 일본어가 대부분이면(번역이 안 된 것) null.
+ */
+fun cleanKorean(raw: String): String? {
+    var s = raw.trim()
+    // 괄호 안의 원문 표기 "(和栗)" 는 지웁니다.
+    s = s.replace(Regex("[（(][^)）]*[\u3040-\u30ff\u4e00-\u9fff][^)）]*[)）]"), "")
+    s = s.replace('〜', '~').replace('～', '~').replace('ー', '~').replace('・', '·')
+    if (!hasJapanese(s)) return s.trim()
+    val jp = s.count(::isJapanese)
+    val letters = s.count { it.isLetter() }
+    if (jp * 3 > letters) return null
+    // 강조용 작은 つ(っ)나 한자 이름 몇 글자만 남은 경우: 일본어 글자만 빼고 씁니다.
+    return s.filterNot(::isJapanese).replace(Regex("[ \t]{2,}"), " ").lines().joinToString("\n") { it.trim() }.trim()
+}
 
 /**
  * Gemini로 만화 페이지를 번역합니다. 그림을 통째로 보내 글자 위치·원문·번역을 한 번에 받습니다.
@@ -292,9 +311,11 @@ class GeminiPages(private val log: (String) -> Unit = {}) {
     private fun parse(raw: String, pics: List<Picture>, brief: Boolean): Found? {
         val o = runCatching { JSONObject(raw) }.getOrNull() ?: return null
         o.optString("k").takeIf { it.isNotBlank() }?.let { learn(it) }
-        val ko = o.optString("t").trim()
         val src = o.optString("s").trim()
-        if (ko.isEmpty() || (lang == "ja" && hasJapanese(ko))) return null
+        val ko = (if (lang == "ja") cleanKorean(o.optString("t")) else o.optString("t").trim()) ?: run {
+            log("버림(번역 안 됨) '${o.optString("t")}'"); return null
+        }
+        if (ko.isEmpty()) return null
         val b = o.optJSONArray("box_2d") ?: o.optJSONArray("b") ?: return null
         val pic = pics.getOrNull((o.optInt("img", 1) - 1).coerceAtLeast(0)) ?: pics[0]
         val a = pic.area
@@ -342,6 +363,7 @@ class GeminiPages(private val log: (String) -> Unit = {}) {
         - A sentence split over several bubbles: translate it as one sentence split over those bubbles in the same order.
         - Interjections (えっ, なっ, はっ) are exclamations (어?, 뭐?!, 헉), never names.
         - Correct Korean spacing (띄어쓰기). Short enough to fit the bubble. No notes or explanations.
+        - "t" must be pure Korean: no kana or kanji at all. Write names in Hangul only, a trailing っ as 읏 (or drop it), 〜 as ~.
     """.trimIndent()
 
     private fun output(multi: Boolean) = """
