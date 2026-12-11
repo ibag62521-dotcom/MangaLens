@@ -8,6 +8,7 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 
 /** 화면 좌표의 사각형 (left, top, right, bottom) */
 data class Box(val l: Int, val t: Int, val r: Int, val b: Int) {
@@ -32,7 +33,7 @@ data class Box(val l: Int, val t: Int, val r: Int, val b: Int) {
 class Picture(val jpeg: String, val area: Box)
 
 /** 찾아서 번역한 글 덩어리 하나 (말풍선, 해설 상자, 그림 속 글씨) */
-data class Found(val box: Box, val source: String, val korean: String, val vertical: Boolean, val lines: Int) {
+data class Found(val box: Box, val source: String, val korean: String, val vertical: Boolean, val lines: Int, val brief: Boolean = false) {
     /** 원문 글자 한 개의 대략적인 크기(px). 번역 글씨 크기를 맞추는 데 씁니다. */
     val glyph get() = ((if (vertical) box.w else box.h) / lines.coerceAtLeast(1)).coerceAtLeast(8)
 }
@@ -41,6 +42,13 @@ data class Found(val box: Box, val source: String, val korean: String, val verti
 data class Line(val box: Box, val text: String)
 
 class ApiException(val code: Int, message: String) : Exception(message)
+
+/** 모델이 응답을 도중에 멈춤(저작권 문구 인용 방지 RECITATION 등). 원문을 받아 적지 않게 해서 다시 묻습니다. */
+private class Stopped(val reason: String) : Exception(reason)
+
+// 원문 받아 적기: 평소에는 전부, 인용 방지로 멈췄을 때는 앞 몇 글자만 받습니다.
+private const val S_FULL = "\"s\": the original text exactly as printed (no furigana)"
+private const val S_BRIEF = "\"s\": ONLY the first 4 characters of the original text (never more)"
 
 /** 요청 하나. 다른 스레드에서 cancel()을 부르면 그 요청만 바로 끊깁니다. (페이지가 넘어갔을 때) */
 class Call {
@@ -135,7 +143,13 @@ class GeminiPages(private val log: (String) -> Unit = {}) {
             tried++
             var got = 0
             try {
-                request(model, keys[k], pics, prompt, call) { got++; onFound(it) }
+                try {
+                    request(model, keys[k], pics, prompt, call, false) { got++; onFound(it) }
+                } catch (e: Stopped) {
+                    // 모델이 원문을 길게 받아 적다가 인용 방지로 멈춘 경우: 원문은 앞 몇 글자만 적게 하고 다시 묻습니다.
+                    log("멈춤 $short ${e.reason} → 원문 없이 다시")
+                    request(model, keys[k], pics, prompt.replace(S_FULL, S_BRIEF), call, true) { got++; onFound(it) }
+                }
                 lastModel = model
                 lastSlot = id
                 trail.add("$short ✓")
@@ -177,7 +191,7 @@ class GeminiPages(private val log: (String) -> Unit = {}) {
         return java.time.Duration.between(t, t.toLocalDate().plusDays(1).atStartOfDay(zone)).toMillis() + 60_000L
     }
 
-    private fun request(model: String, key: String, pics: List<Picture>, prompt: String, call: Call, emit: (Found) -> Unit) {
+    private fun request(model: String, key: String, pics: List<Picture>, prompt: String, call: Call, brief: Boolean, emit: (Found) -> Unit) {
         val parts = JSONArray()
         pics.forEachIndexed { i, p ->
             if (pics.size > 1) parts.put(JSONObject().put("text", "Image ${i + 1}:"))
@@ -212,26 +226,30 @@ class GeminiPages(private val log: (String) -> Unit = {}) {
                 val err = http.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
                 val msg = runCatching { JSONObject(err).getJSONObject("error").optString("message") }.getOrDefault(err.take(200))
                 // 이 모델이 모르는 설정이면 빼고 다시 보냅니다.
-                if (code == 400 && msg.contains("thinking", true) && model !in noThinking) { noThinking.add(model); return request(model, key, pics, prompt, call, emit) }
-                if (code == 400 && (msg.contains("media", true) || msg.contains("resolution", true)) && model !in noMedia) { noMedia.add(model); return request(model, key, pics, prompt, call, emit) }
-                if (code == 400 && msg.contains("schema", true) && model !in noSchema) { noSchema.add(model); return request(model, key, pics, prompt, call, emit) }
+                if (code == 400 && msg.contains("thinking", true) && model !in noThinking) { noThinking.add(model); return request(model, key, pics, prompt, call, brief, emit) }
+                if (code == 400 && (msg.contains("media", true) || msg.contains("resolution", true)) && model !in noMedia) { noMedia.add(model); return request(model, key, pics, prompt, call, brief, emit) }
+                if (code == 400 && msg.contains("schema", true) && model !in noSchema) { noSchema.add(model); return request(model, key, pics, prompt, call, brief, emit) }
                 throw ApiException(code, msg)
             }
             val objects = ObjectStream()
             val raw = StringBuilder()
             var count = 0
+            var stop = ""
             http.inputStream.bufferedReader().use { reader ->
                 while (true) {
                     val line = reader.readLine() ?: break
                     if (!line.startsWith("data:")) continue
                     first.set(true)
                     val chunk = runCatching { JSONObject(line.substring(5).trim()) }.getOrNull() ?: continue
-                    val partsOut = chunk.optJSONArray("candidates")?.optJSONObject(0)?.optJSONObject("content")?.optJSONArray("parts") ?: continue
+                    chunk.optJSONObject("promptFeedback")?.optString("blockReason")?.takeIf { it.isNotEmpty() }?.let { stop = it }
+                    val cand = chunk.optJSONArray("candidates")?.optJSONObject(0)
+                    cand?.optString("finishReason")?.takeIf { it.isNotEmpty() && it != "STOP" && it != "MAX_TOKENS" }?.let { stop = it }
+                    val partsOut = cand?.optJSONObject("content")?.optJSONArray("parts") ?: continue
                     val text = (0 until partsOut.length()).joinToString("") { partsOut.getJSONObject(it).optString("text") }
                     if (raw.length < 4000) raw.append(text)
                     for (obj in objects.feed(text)) {
                         log("RAW $model $obj")
-                        val f = parse(obj, pics) ?: continue
+                        val f = parse(obj, pics, brief) ?: continue
                         count++
                         remember(f.korean)
                         emit(f)
@@ -240,6 +258,7 @@ class GeminiPages(private val log: (String) -> Unit = {}) {
             }
             // 끊긴 요청은(페이지가 넘어감) 받다 만 결과를 성공으로 치지 않습니다.
             if (call.cancelled.get()) throw InterruptedException()
+            if (stop.isNotEmpty()) { log("응답 멈춤 $model $stop (받은 것 ${count}개)"); if (!brief) throw Stopped(stop) }
             if (count == 0 && !Regex("\\[\\s*]").containsMatchIn(raw)) log("결과 없음 $model: ${raw.take(300)}")
         } finally {
             watchdog.interrupt()
@@ -261,7 +280,7 @@ class GeminiPages(private val log: (String) -> Unit = {}) {
         return t("ARRAY").put("items", t("OBJECT").put("properties", props).put("required", required).put("propertyOrdering", order))
     }
 
-    private fun parse(raw: String, pics: List<Picture>): Found? {
+    private fun parse(raw: String, pics: List<Picture>, brief: Boolean): Found? {
         val o = runCatching { JSONObject(raw) }.getOrNull() ?: return null
         o.optString("k").takeIf { it.isNotBlank() }?.let { learn(it) }
         val ko = o.optString("t").trim()
@@ -279,7 +298,7 @@ class GeminiPages(private val log: (String) -> Unit = {}) {
         val box = parts.reduce { u, p -> u.union(p) }
         if (box.w < 6 || box.h < 6) return null
         val vertical = lang == "ja" && (o.optInt("v", 0) == 1 || box.h > box.w * 1.5)
-        return Found(box, src, ko, vertical, o.optInt("n", parts.size).coerceIn(1, 14))
+        return Found(box, src, ko, vertical, o.optInt("n", parts.size).coerceIn(1, 14), brief)
     }
 
     private fun learn(k: String) = k.split(';').forEach { pair ->
@@ -319,7 +338,7 @@ class GeminiPages(private val log: (String) -> Unit = {}) {
     private fun output(multi: Boolean) = """
         Output ONLY a JSON array, one object per text block, in reading order. Keys:
         ${if (multi) "\"img\": the image number this block is in,\n        " else ""}"box_2d": [ymin, xmin, ymax, xmax] bounding box of the block's original lettering${if (multi) " in that image" else ""}, normalized to 0-1000, tight around the letters
-        "s": the original text exactly as printed (no furigana)
+        $S_FULL
         "t": the Korean translation
         "v": 1 if the original is written vertically, else 0
         "n": number of lines (columns if vertical) of the original
@@ -419,7 +438,18 @@ class Board(private val screen: Box) {
         if (lines.isEmpty()) return f
         val free = lines.filter { l -> hasSource(l.text) && shown.none { it.box.contains(l.box.cx, l.box.cy) } }
         val src = chars(f.source)
-        if (src.length >= 2) {
+        if (f.brief && src.length >= 2) {
+            // 원문 앞 몇 글자만 있는 경우: 그 글자로 시작하는 줄을 찾아, 그 줄과 모델 상자 안의 줄들을 덮습니다.
+            val near = f.box.grow(maxOf(f.box.w, f.box.h) + 40)
+            val head = free.filter { near.contains(it.box.cx, it.box.cy) && score(f.source, it.text) >= 0.75 }
+                .minByOrNull { l -> abs(l.box.cx - f.box.cx) + abs(l.box.cy - f.box.cy) }
+            if (head != null) {
+                val shift = Box(f.box.l + (head.box.cx - f.box.cx) / 2, f.box.t + (head.box.cy - f.box.cy) / 2, f.box.r + (head.box.cx - f.box.cx) / 2, f.box.b + (head.box.cy - f.box.cy) / 2)
+                val group = free.filter { it === head || shift.contains(it.box.cx, it.box.cy) }
+                val u = group.fold(head.box) { a, l -> a.union(l.box) }
+                if (u.area <= maxOf(f.box.area * 3, 1L)) return f.copy(box = u.grow(4).clip(screen))
+            }
+        } else if (src.length >= 2) {
             // 모델 위치가 말풍선 하나 크기만큼 어긋나는 일도 있어서, 원문이 충분히 길면(4자 이상) 넓게 찾습니다.
             val near = if (src.length >= 4) f.box.grow(maxOf(f.box.w, f.box.h) + 60) else f.box.grow(maxOf(f.box.w, f.box.h) / 2 + 20)
             val match = free.filter { near.contains(it.box.cx, it.box.cy) && chars(it.text).length >= 1 && score(it.text, f.source) >= 0.6 }
