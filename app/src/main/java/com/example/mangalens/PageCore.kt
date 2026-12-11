@@ -466,6 +466,31 @@ class Board(private val screen: Box) {
         return f
     }
 
+    /**
+     * 번역 상자가 말풍선의 줄 일부만 덮어 원문 줄이 삐져나온 경우: 그 줄이 상자 바로 옆에 있고 그 번역의 원문에 들어 있는
+     * 글자라면(같은 말풍선), 상자를 그 줄까지 넓힙니다. (이미 번역된 말풍선이라 다시 물어도 모델이 답하지 않습니다)
+     * 돌려주는 값: (원래 결과, 넓힌 결과) 목록
+     */
+    fun absorb(lines: List<Line>, lang: String): List<Pair<Found, Found>> {
+        val out = mutableListOf<Pair<Found, Found>>()
+        for (l in uncovered(lines, lang)) {
+            val host = shown.filter { f ->
+                val reach = maxOf(f.glyph, minOf(l.box.w, l.box.h)) * 2
+                f.box.grow(reach).contains(l.box.cx, l.box.cy) && chars(l.text).length >= 2 && score(l.text, f.source) >= 0.6
+            }.minByOrNull { f -> kotlin.math.abs(f.box.cx - l.box.cx) + kotlin.math.abs(f.box.cy - l.box.cy) } ?: continue
+            val grown = host.box.union(l.box.grow(3)).clip(screen)
+            if (grown.area > host.box.area * 2.5) continue
+            // 넓힌 상자가 다른 번역 상자를 덮게 되면 넓히지 않습니다.
+            if (shown.any { it !== host && it.box.overlap(grown) * 3 > it.box.area }) continue
+            val wider = host.copy(box = grown, lines = host.lines + 1)
+            shown[shown.indexOf(host)] = wider
+            val orig = out.firstOrNull { it.second === host }?.first ?: host
+            out.removeAll { it.second === host }
+            out.add(orig to wider)
+        }
+        return out
+    }
+
     /** accept()가 더 확실한 결과로 바꾸느라 화면에서 내려야 하는 것들 */
     val replaced = mutableListOf<Found>()
 

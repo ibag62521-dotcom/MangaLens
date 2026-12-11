@@ -410,6 +410,14 @@ class OverlayService : Service() {
                     // 만화 밖(사이트 메뉴·제목·날짜·배너)의 글자는 모델이 일부러 뺀 것이라 다시 묻지 않습니다:
                     //  ① 번역 상자들이 있는 만화 영역 밖의 줄은 빼고  ② 전에 다시 물었는데도 번역할 게 아니었던 줄은 기억해 둡니다.
                     val all = ocr.await()
+                    // 말풍선 일부 줄만 덮인 경우 상자를 넓혀 덮습니다.
+                    for ((was, now) in board.absorb(all, lang)) {
+                        placed.remove(was)?.let { b -> bubbleItems.indexOf(b).takeIf { it >= 0 }?.let { removeBubbleAt(it) } }
+                        val b = toBubble(now, shot)
+                        placed[now] = b
+                        runCatching { addBubble(b) }
+                        mlog("WIDEN '${now.korean}' ${was.box} → ${now.box}")
+                    }
                     // (번역이 2개 이하로 적게 나왔으면 만화 영역을 가늠할 수 없으니 화면 전체를 봅니다)
                     val zone = if (board.shown.size < 3) null else
                         board.shown.map { it.box }.reduceOrNull { a, b -> a.union(b) }?.grow(shot.width / 12, shot.height / 14)
