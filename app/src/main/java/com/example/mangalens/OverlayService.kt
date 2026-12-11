@@ -406,7 +406,8 @@ class OverlayService : Service() {
                         val regions = Board.regions(missed, crop.toBox())
                         val before = count
                         try {
-                            stream { c, emit -> engine.recover(regions.map { Picture(encode(shot, it.toRect(), zoom = true), it) }, emit, c) }
+                            val hints = regions.map { r -> missed.filter { r.contains(it.box.cx, it.box.cy) }.map { it.text } }
+                            stream { c, emit -> engine.recover(regions.map { Picture(encode(shot, it.toRect(), zoom = true), it) }, hints, emit, c) }
                         } catch (e: ApiException) { mlog("RECOVER 실패 ${e.code} ${e.message}") }
                         recovered = count - before
                         mlog("RECOVER 영역 ${regions.size}곳 → ${recovered}개 추가")

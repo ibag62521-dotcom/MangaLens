@@ -124,7 +124,7 @@ class GeminiPages(private val log: (String) -> Unit = {}) {
     }
 
     /** 놓친 글자가 있는 부분만 확대해 다시 번역 (여러 조각을 한 번에) */
-    fun recover(pics: List<Picture>, onFound: (Found) -> Unit, call: Call = Call()) = run(pics, recoverPrompt(pics.size), onFound, call)
+    fun recover(pics: List<Picture>, hints: List<List<String>>, onFound: (Found) -> Unit, call: Call = Call()) = run(pics, recoverPrompt(pics.size, hints), onFound, call)
 
     private fun run(pics: List<Picture>, prompt: String, onFound: (Found) -> Unit, call: Call) {
         if (keys.isEmpty()) throw ApiException(401, "Gemini API 키를 앱에 입력해 주세요")
@@ -365,13 +365,17 @@ class GeminiPages(private val log: (String) -> Unit = {}) {
         ${output(n > 1)}
     """.trimIndent()
 
-    private fun recoverPrompt(n: Int) = """
+    private fun recoverPrompt(n: Int, hints: List<List<String>>) = """
         You are a professional manga translator. ${if (n > 1) "These $n images are zoomed parts" else "This image is a zoomed part"} of a $source manga page.
         Translate every piece of $source comic text visible in ${if (n > 1) "each image" else "the image"} into Korean: bubbles, narration,
         lettering on the art, readable sound effects. Text cut off at the image edge: translate only if you can read it fully.
         Ignore furigana and Korean text. Also ignore everything that is not part of the comic artwork: the reader website or app
         (toolbars, buttons, menus, page counters, episode titles, dates, comments), app-install or store banners (Google Play,
         company names), logos and ads. If the only text in an image is such UI, output nothing for that image.
+
+        The phone's OCR found this text in ${if (n > 1) "these images" else "the image"} that is not translated yet (OCR may misread characters;
+        the image is the truth). Make sure each of these is translated, unless it is UI as described above:
+        ${hints.mapIndexed { i, h -> (if (n > 1) "Image ${i + 1}: " else "") + h.joinToString(" / ") }.joinToString("\n        ")}
 
         ${rules()}
         ${extras()}
@@ -484,7 +488,7 @@ class Board(private val screen: Box) {
 
     companion object {
         /** 놓친 줄들을 가까운 것끼리 묶어, 확대해서 다시 볼 영역(최대 3개)을 만듭니다. */
-        fun regions(missed: List<Line>, screen: Box, maxRegions: Int = 3): List<Box> {
+        fun regions(missed: List<Line>, screen: Box, maxRegions: Int = 4): List<Box> {
             if (missed.isEmpty()) return emptyList()
             val minSide = minOf(screen.w, screen.h) * 2 / 5
             var boxes = missed.map { l ->
@@ -495,18 +499,20 @@ class Board(private val screen: Box) {
                 if (b.h < minSide) b = b.grow(0, (minSide - b.h) / 2)
                 b.clip(screen)
             }
-            // 겹치는 영역은 합칩니다.
+            // 겹치는 영역은 합칩니다. 단 합친 영역이 화면의 3분의 1을 넘으면 합치지 않습니다. (너무 크면 확대 효과가 없습니다)
             var merged = true
             while (merged) {
                 merged = false
                 loop@ for (i in boxes.indices) for (j in i + 1 until boxes.size) if (boxes[i].overlap(boxes[j]) > 0) {
                     val u = boxes[i].union(boxes[j])
+                    if (u.area * 3 > screen.area) continue
                     boxes = boxes.filterIndexed { k, _ -> k != i && k != j } + u
                     merged = true
                     break@loop
                 }
             }
-            return boxes.sortedByDescending { it.area }.take(maxRegions).sortedBy { it.t }
+            // 놓친 줄이 많이 든 영역부터 고릅니다.
+            return boxes.sortedByDescending { b -> missed.count { b.contains(it.box.cx, it.box.cy) } }.take(maxRegions).sortedBy { it.t }
         }
     }
 }
