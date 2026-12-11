@@ -74,22 +74,10 @@ fun translationPrompt(
         glossaryText + context + "Lines:\n" + lines.joinToString("\n")
 }
 
-/** 온라인(그림 포함) 번역용: 번호와 교정한 원문을 함께 받아, 줄이 밀리거나 글자 인식 오류가 번역에 섞이는 것을 막습니다. */
-fun checkedPrompt(lang: String, items: List<OcrItem>, glossary: String, recent: List<String>): String {
-    val base = translationPrompt(lang, items, glossary, recent, hasImage = true)
-    val head = base.substringBefore("Lines:\n")
-    val lines = base.substringAfter("Lines:\n")
-    return head.replace(
-        Regex("- Output ONLY a JSON array of exactly \\d+ Korean strings in the same order\\."),
-        "- Output ONLY a JSON array of objects, one per numbered line, in order: " +
-            "{\"i\": line number, \"s\": the original text AS YOU READ IT IN THE IMAGE (corrected), \"t\": Korean translation}.\n" +
-            "- First read the line in the image and fix OCR mistakes in \"s\", then translate that corrected text into \"t\". " +
-            "Optionally add \"k\": personal names in that line as \"原文=한글;原文=한글\". Never leave Japanese or English in \"t\". Never merge, split or reorder lines; use \"t\": \"\" for noise."
-    ) + "Lines:\n" + lines
-}
+// glyph: 원문 글자 하나의 크기(px), background: 말풍선 바탕색
+data class Bubble(val box: android.graphics.Rect, val text: String, val glyph: Int, val vertical: Boolean, val background: Int)
 
-fun hasSourceScript(s: String) = s.any { it in '\u3040'..'\u30ff' || it in '\u4e00'..'\u9fff' }
-
+class EmptyResult(message: String) : Exception(message)
 
 /** 진단 기록 (adb logcat -s MangaLens). 화면에는 보이지 않습니다. */
 fun mlog(s: String) { android.util.Log.i("MangaLens", s.take(900)) }

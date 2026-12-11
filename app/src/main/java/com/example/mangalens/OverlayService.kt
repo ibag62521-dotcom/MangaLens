@@ -13,8 +13,6 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Rect
-import android.os.SystemClock
-import android.graphics.Typeface
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.ImageReader
@@ -23,19 +21,18 @@ import android.media.projection.MediaProjectionManager
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
-import android.text.StaticLayout
-import android.text.TextPaint
-import android.util.TypedValue
+import android.os.SystemClock
+import android.util.Base64
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.TextView
-import android.widget.Toast
+import java.io.ByteArrayOutputStream
 import java.io.File
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
 import kotlin.math.abs
-import kotlin.math.sqrt
 
 private class Stale : Exception()
 
@@ -59,73 +56,29 @@ class OverlayService : Service() {
         const val ACTION_STOP = "com.example.mangalens.STOP"
     }
 
-    private var cloud: MangaTranslator? = null
+    private val engine = GeminiPages { mlog(it) }
     private var offline: OfflineTranslator? = null
     private var offlinePath: String? = null
-    private var scanner: OcrScanner? = null
-    private var scannerLang = ""
+    private var finder: TextFinder? = null
+    private var finderLang = ""
     private var lang = "ja"
     private var mode = "auto"
+    private var mock = false
     private var callback: MediaProjection.Callback? = null
     private var reset = false // 설정이 바뀌었거나 강제 번역을 눌렀을 때
     private var force = false
-    private var lastStatus = ""
     private var button: TextView? = null
     private val bubbleViews = mutableListOf<View>()
     private val bubbleRects = mutableListOf<Rect>()
     private val bubbleItems = mutableListOf<Bubble>()
-    // 같은 장면을 다시 번역할 때(길게 눌러 강제 번역 등): 기존 말풍선을 지우지 않고 두었다가,
-    // 새 결과와 같은 번역이면 그대로 두고, 달라진 것만 바꿉니다. 끝까지 짝이 없는 옛 말풍선만 지웁니다.
-    private val oldBubbles: MutableSet<Bubble> = java.util.Collections.newSetFromMap(java.util.IdentityHashMap())
-
-    // 같은 대사가 두 번 오면(본 번역 + 보충 번역, 모델의 중복 출력) 옆으로 밀어 붙이지 않고 하나만 남깁니다.
-    private fun norm(s: String) = s.filter { it.isLetterOrDigit() }
-    private fun sameText(a: String, b: String): Boolean {
-        val x = norm(a)
-        val y = norm(b)
-        if (x.isEmpty() || y.isEmpty()) return false
-        if (x == y) return true
-        val (short, long) = if (x.length <= y.length) x to y else y to x
-        if (short.length >= 4 && long.contains(short)) return true
-        // 표현만 조금 다른 같은 번역("그룹 이름" / "그룹명")도 같은 대사로 봅니다: 두 글자씩 묶어 70% 이상 겹치면 같음
-        if (short.length < 8 || short.length * 10 < long.length * 6) return false
-        fun pairs(s: String) = s.windowed(2).toSet()
-        val p = pairs(x)
-        val q = pairs(y)
-        return (p intersect q).size * 10 >= minOf(p.size, q.size) * 7
-    }
-    private fun near(a: Rect, b: Rect, factor: Double = 2.5): Boolean {
-        val reach = maxOf(a.width(), a.height(), b.width(), b.height()) * factor
-        val dx = (a.centerX() - b.centerX()).toDouble()
-        val dy = (a.centerY() - b.centerY()).toDouble()
-        return dx * dx + dy * dy < reach * reach
-    }
-    private fun heavyOverlap(a: Rect, b: Rect): Boolean {
-        val smaller = minOf(a.width().toLong() * a.height(), b.width().toLong() * b.height())
-        return smaller > 0 && overlapArea(a, b) > 0.5 * smaller
-    }
-    /** 이미 화면에 있는 같은 말풍선의 번호, 없으면 -1 */
-    private fun duplicateOf(b: Bubble, except: Int = -1): Int = bubbleItems.indices.firstOrNull { i ->
-        val it = bubbleItems[i]
-        // 아주 짧은 대사("흔들", "어?")는 같은 말이 여러 번 나올 수 있어 바로 붙어 있을 때만 중복으로 봅니다.
-        i != except && heavyOverlap(it.box, b.box) && (sameText(it.text, b.text) || norm(it.text) == norm(b.text))
-    } ?: -1
-    private fun removeBubbleAt(i: Int) {
-        runCatching { wm.removeView(bubbleViews[i]) }
-        bubbleViews.removeAt(i)
-        bubbleRects.removeAt(i)
-        bubbleItems.removeAt(i)
-    }
     private var reader: ImageReader? = null
     @Volatile private var frame: Bitmap? = null
     private var loop: Job? = null
-    @Volatile private var liveItems: List<OcrItem>? = null
     private var startedAt = 0L
-    private var lastStaleCheck = 0L
     private var frameCheckedAt = 0L
 
     // 이미 번역한 페이지는 저장해 두었다가, 다시 보면 요청 없이 바로 보여줍니다.
-    private class Cached(val lang: String, val mode: String, val width: Int, val height: Int, val sig: IntArray, val bubbles: List<Bubble>)
+    private class Cached(val key: String, val width: Int, val height: Int, val sig: IntArray, val bubbles: List<Bubble>)
     private val cache = ArrayDeque<Cached>()
     private var paused = false
 
@@ -153,7 +106,6 @@ class OverlayService : Service() {
         startForeground(1, buildNotification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
 
         wm = getSystemService(WindowManager::class.java)
-        // 이미 실행 중인데 화면 공유를 새로 받았다면, 이전 것을 정리하고 새로 시작합니다.
         if (projection != null) stopCapture()
         @Suppress("DEPRECATION")
         val data = intent.getParcelableExtra<Intent>("data") ?: run { stopSelf(); return START_NOT_STICKY }
@@ -193,25 +145,17 @@ class OverlayService : Service() {
         val prefs = getSharedPreferences("settings", MODE_PRIVATE)
         lang = prefs.getString("lang", "ja") ?: "ja"
         mode = prefs.getString("mode", "auto") ?: "auto"
+        mock = prefs.getString("e2e_mock", "") == "1"
         val glossary = prefs.getString("glossary", "").orEmpty()
-        // 키는 공백·줄바꿈·쉼표로 여러 개 적을 수 있습니다. 앞에 적은 키부터 쓰고, 한도가 차면 다음 키로 넘어갑니다.
-        fun list(name: String) = prefs.getString(name, "").orEmpty().split(Regex("[\\s,;]+")).filter { it.length > 8 }.distinct()
-        val keys = mapOf(
-            "gemini" to list("key"),
-            "groq" to list("key_groq"),
-            "mistral" to list("key_mistral"),
-            "openrouter" to list("key_openrouter")
-        )
-        (cloud ?: MangaTranslator().also { m ->
-            cloud = m
-            // 하루 안에 확인한 '쓸 수 없는 모델' 목록은 다시 시도하지 않습니다.
-            val state = getSharedPreferences("models", MODE_PRIVATE)
-            if (System.currentTimeMillis() - state.getLong("at", 0L) < 24 * 3600_000L) m.loadState(state.getString("state", "").orEmpty())
-        }).apply { mock = prefs.getString("e2e_mock", "") == "1" }.update(lang, keys, glossary)
-        if (scanner == null || scannerLang != lang) {
-            scanner?.close()
-            scanner = OcrScanner(lang).also { sc -> scope.launch(Dispatchers.Default) { sc.warmUp() } }
-            scannerLang = lang
+        engine.lang = lang
+        engine.mode = mode
+        engine.glossary = glossary
+        // 키는 줄바꿈·공백·쉼표로 여러 개 적을 수 있습니다. 앞의 키부터 쓰고, 한도가 차면 다음 키로 넘어갑니다.
+        engine.keys = prefs.getString("key", "").orEmpty().split(Regex("[\\s,;]+")).filter { it.length > 8 }.distinct()
+        if (finder == null || finderLang != lang) {
+            finder?.close()
+            finder = TextFinder(lang).also { f -> scope.launch(Dispatchers.Default) { f.warmUp() } }
+            finderLang = lang
         }
         val path = modelPath(prefs)
         if (path != offlinePath) {
@@ -220,30 +164,327 @@ class OverlayService : Service() {
             offlinePath = path
         }
         offline?.let { it.lang = lang; it.glossary = glossary }
-        if (mode != "offline") {
-            offline?.unload() // 온라인으로 바꾸면 모델이 차지하던 램을 돌려줍니다.
-        } else offline?.let { local ->
-            // 오프라인 모드는 모델을 미리 올려 둡니다. (몇 초~수십 초 걸릴 수 있어요)
+        if (mode != "offline") offline?.unload()
+        else offline?.let { local ->
             scope.launch {
                 toast("오프라인 모델을 불러오는 중이에요…")
-                try {
-                    local.warmUp()
-                    toast("오프라인 모델 준비 완료")
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Throwable) {
-                    toast("오프라인 모델을 불러오지 못했어요: ${e.javaClass.simpleName} ${e.message}")
-                }
+                try { local.warmUp(); toast("오프라인 모델 준비 완료") }
+                catch (e: CancellationException) { throw e }
+                catch (e: Throwable) { toast("오프라인 모델을 불러오지 못했어요: ${e.javaClass.simpleName} ${e.message}") }
             }
         }
-        scope.launch { cloud?.warmUp() }
         cache.clear()
         clearOverlay()
         reset = true
         if (!first) {
-            val name = mapOf("auto" to "자동", "fast" to "빠름", "quality" to "정확", "offline" to "오프라인")[mode]
+            val name = mapOf("auto" to "빠름", "fast" to "빠름", "quality" to "정확", "offline" to "오프라인")[mode]
             toast("설정을 적용했어요 · 모드: $name")
         }
+    }
+
+    private fun buttonRect(): Rect? {
+        val lp = button?.layoutParams as? WindowManager.LayoutParams ?: return null
+        return Rect(lp.x, lp.y, lp.x + lp.width, lp.y + lp.height).apply { inset(-dp(8), -dp(8)) }
+    }
+
+    // ---------------- 화면을 지켜보다가, 새 장면에서 멈추면 번역합니다 ----------------
+
+    private fun startLoop() {
+        loop?.cancel()
+        loop = scope.launch {
+            var previous: IntArray? = null
+            var done: IntArray? = null   // 마지막으로 번역한 화면
+            var stable = 0
+            var nextRequest = 0L
+            var sigFrame: Bitmap? = null
+            var sigCache: IntArray? = null
+            var beat = 0L
+            mlog("loop 시작 mode=$mode lang=$lang")
+            while (isActive) {
+                try {
+                    delay(150)
+                    if (SystemClock.elapsedRealtime() - beat > 5000) {
+                        beat = SystemClock.elapsedRealtime()
+                        mlog("상태: frame=${frame?.let { "${it.width}x${it.height}" }} stable=$stable done=${done != null} bubbles=${bubbleViews.size}")
+                    }
+                    // 첫 화면이 안 들어오면 캡처를 다시 연결합니다.
+                    if (frame == null && SystemClock.elapsedRealtime() - frameCheckedAt > 1500) {
+                        frameCheckedAt = SystemClock.elapsedRealtime()
+                        runCatching { attachReader() }
+                        if (SystemClock.elapsedRealtime() - startedAt > 4000) toast("화면을 가져오는 중이에요…")
+                    }
+                    if (reset) {
+                        reset = false
+                        done = null; stable = 0; nextRequest = 0L
+                        if (!force) clearOverlay()
+                    }
+                    val shot = frame ?: continue
+                    val now = if (shot === sigFrame && sigCache != null) sigCache!! else
+                        withContext(Dispatchers.Default) { signature(shot) }.also { sigFrame = shot; sigCache = it }
+                    val moving = previous?.let { changed(it, now, shot.width, shot.height) } ?: true
+                    previous = now
+                    // 마지막으로 번역한 화면과 12% 넘게 다르면 새 장면입니다. (스크롤이 조금씩 쌓여도 잡힙니다)
+                    val ratio = done?.let { changeRatio(it, now, shot.width, shot.height) }
+                    val fresh = ratio == null || ratio > 0.12f
+                    if (fresh && bubbleViews.isNotEmpty() && !force) {
+                        mlog("CLEAR 화면 바뀜 ${"%.2f".format(ratio ?: 1f)} 말풍선 ${bubbleViews.size}개")
+                        clearOverlay()
+                        done = null; stable = 0
+                        continue
+                    }
+                    stable = if (moving) 0 else stable + 1
+                    if (stable < 1 || !fresh || SystemClock.elapsedRealtime() < nextRequest) continue
+
+                    val key = "$lang/$mode"
+                    val hit = cache.firstOrNull { it.key == key && it.width == shot.width && it.height == shot.height && !changed(it.sig, now, shot.width, shot.height, 0.015f) }
+                    if (hit != null && !force) {
+                        hit.bubbles.forEach { runCatching { addBubble(it) } }
+                        done = now
+                        toast("저장해 둔 번역을 보여줬어요 · 요청 없음")
+                        continue
+                    }
+                    val forced = force
+                    force = false
+                    button?.text = "…"
+                    val result = try {
+                        translateScene(shot, now, forced)
+                    } catch (e: Stale) {
+                        mlog("STALE 번역 중 화면 바뀜")
+                        clearOverlay()
+                        done = null
+                        nextRequest = SystemClock.elapsedRealtime() + 300
+                        null
+                    } finally {
+                        button?.text = if (paused) "▶" else "Ⅱ"
+                    }
+                    if (result != null) {
+                        done = now
+                        nextRequest = SystemClock.elapsedRealtime() + result
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    toast("내부 오류: ${e.javaClass.simpleName} ${e.message}")
+                    button?.text = if (paused) "▶" else "Ⅱ"
+                    delay(1500)
+                }
+            }
+        }
+    }
+
+    /** 다른 스레드에서 도는 번역 요청을, 이 코루틴이 취소되면(페이지가 넘어가면) 바로 끊습니다. */
+    private suspend fun <T> blocking(block: () -> T): T = withContext(Dispatchers.IO) {
+        val h = coroutineContext.job.invokeOnCompletion { if (it != null) engine.cancel() }
+        try { block() } catch (e: InterruptedException) { throw CancellationException("cancelled") } finally { h.dispose() }
+    }
+
+    private fun encode(shot: Bitmap, area: Rect, zoom: Boolean = false): String {
+        val region = Bitmap.createBitmap(shot, area.left, area.top, area.width(), area.height())
+        val long = maxOf(region.width, region.height)
+        // 페이지 전체는 원래 해상도 그대로(긴 변 2400px까지), 다시 보는 조각은 1280px 이상으로 키워 보냅니다.
+        val scale = if (zoom) (1280f / long).coerceIn(1f, 2.5f) else minOf(1f, 2400f / long)
+        val sent = if (scale != 1f) Bitmap.createScaledBitmap(region, (region.width * scale).toInt(), (region.height * scale).toInt(), true) else region
+        val out = ByteArrayOutputStream()
+        sent.compress(Bitmap.CompressFormat.JPEG, 92, out)
+        if (sent !== region) sent.recycle()
+        if (region !== shot) region.recycle()
+        return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+    }
+
+    private fun toBubble(f: Found, shot: Bitmap): Bubble {
+        val r = f.box.toRect()
+        return Bubble(r, f.korean, f.glyph, f.vertical, paperColor(shot, r))
+    }
+
+    /**
+     * 한 장면을 번역합니다. 돌려주는 값: 다음 번역까지 기다릴 시간(ms). 오류로 끝나도 장면은 '처리함'으로 둡니다.
+     *  1) 기기 글자 인식과 Gemini 페이지 번역을 동시에 시작합니다. 번역은 도착하는 대로 하나씩 화면에 올립니다.
+     *  2) 끝나면 기기가 읽은 원문 중 아직 안 덮인 줄이 있는지 보고, 있으면 그 부분만 확대해 한 번 더 번역합니다.
+     */
+    private suspend fun translateScene(shot: Bitmap, sig: IntArray, forced: Boolean): Long? = coroutineScope {
+        val started = SystemClock.elapsedRealtime()
+        val crop = cropRect(shot)
+        val screen = Box(0, 0, shot.width, shot.height)
+        val own = ownRects().map { it.toBox() }
+        val board = Board(screen)
+        // 강제 번역(길게 누름): 보이던 번역은 새 결과가 같은 자리에 올 때까지 두고, 같은 번역이면 그대로 둡니다.
+        val old = if (forced) bubbleItems.toMutableList() else mutableListOf()
+        if (!forced) clearOverlay()
+        var firstMs = -1L
+        var count = 0
+        var ocrLines: List<Line> = emptyList()
+
+        // 번역 중 페이지가 넘어가면(연속 두 화면이 18% 넘게 다름) 바로 멈춥니다.
+        val watcher = launch {
+            var checked: Bitmap? = null
+            var changedFrames = 0
+            while (true) {
+                delay(350)
+                val latest = frame ?: continue
+                if (latest === checked || latest === shot) continue
+                checked = latest
+                val s = withContext(Dispatchers.Default) { signature(latest) }
+                changedFrames = if (changeRatio(sig, s, shot.width, shot.height) > 0.18f) changedFrames + 1 else 0
+                if (changedFrames >= 2) throw Stale()
+            }
+        }
+        val ocr = async(Dispatchers.Default) {
+            runCatching { finder?.read(shot, crop).orEmpty() }.getOrElse { mlog("OCR 실패 $it"); emptyList() }
+                .filter { l -> own.none { it.overlap(l.box) * 2 > l.box.area } }
+                .also { ocrLines = it; mlog("OCR ${it.size}줄 ${SystemClock.elapsedRealtime() - started}ms") }
+        }
+        fun lines() = ocrLines
+
+        fun show(f: Found) {
+            val keep = old.indexOfFirst { o -> o.text == f.korean && f.box.overlap(o.box.toBox()) * 2 > minOf(f.box.area, o.box.toBox().area) }
+            if (keep >= 0) {
+                old.removeAt(keep)
+                board.shown.add(f)
+                count++
+                return
+            }
+            // 같은 자리의 옛 번역은 새 번역으로 바꿉니다.
+            old.filter { o -> o.box.toBox().overlap(f.box) > 0 }.forEach { o -> bubbleItems.indexOf(o).takeIf { it >= 0 }?.let { removeBubbleAt(it) }; old.remove(o) }
+            val ok = board.accept(f, lines(), own)
+            if (ok == null) { mlog("SKIP '${f.korean}' ${f.box}"); return }
+            mlog("ADD '${f.korean}' ${ok.box} v=${ok.vertical} (모델 ${f.box})")
+            try {
+                addBubble(toBubble(ok, shot))
+                count++
+                if (firstMs < 0) firstMs = SystemClock.elapsedRealtime() - started
+            } catch (e: Exception) { toast("표시 오류: ${e.javaClass.simpleName} ${e.message}") }
+        }
+
+        suspend fun stream(call: ((Found) -> Unit) -> Unit) {
+            val ch = Channel<Found>(Channel.UNLIMITED)
+            val job = async(Dispatchers.IO) { try { blocking { call { ch.trySend(it) } } } finally { ch.close() } }
+            for (f in ch) show(f)
+            job.await()
+        }
+
+        try {
+            val useOffline = mode == "offline" || (!mock && offline != null && (!engine.usable() || engine.waitMs() > 0))
+            var label: String
+            var recovered = 0
+            when {
+                mock -> {
+                    // 자동 점검(에뮬레이터) 전용: 번역 서버 없이 인식·배치·표시만 확인합니다.
+                    val items = finder!!.blocks(ocr.await(), shot)
+                    items.forEachIndexed { i, it -> show(Found(it.box.toBox(), it.source, "${i + 1}번 " + "가나다라마바사"[i % 7].toString().repeat(it.source.length.coerceIn(2, 12)), it.vertical, 1)) }
+                    label = "점검용"
+                }
+                useOffline -> {
+                    val local = offline ?: throw ApiException(404, "오프라인 모델이 없어요. 앱에서 먼저 받아 주세요")
+                    val items = finder!!.blocks(ocr.await(), shot)
+                    local.translate(items) { b -> show(Found(b.box.toBox(), "", b.text, b.vertical, 1)) }
+                    label = "오프라인(Gemma 4)"
+                }
+                else -> {
+                    stream { emit -> engine.page(Picture(encode(shot, crop), crop.toBox()), emit) }
+                    label = "Gemini ${engine.lastModel.removePrefix("gemini-")}"
+                    val trail = engine.lastTrail
+                    // 놓친 글자: 기기가 읽었는데 번역 상자가 덮지 않은 원문 줄
+                    val missed = board.uncovered(ocr.await(), lang)
+                    if (missed.isNotEmpty()) {
+                        mlog("MISSED ${missed.size}줄: " + missed.joinToString(" | ") { it.text })
+                        val regions = Board.regions(missed, crop.toBox())
+                        val before = count
+                        try {
+                            stream { emit -> engine.recover(regions.map { Picture(encode(shot, it.toRect(), zoom = true), it) }, emit) }
+                        } catch (e: ApiException) { mlog("RECOVER 실패 ${e.code} ${e.message}") }
+                        recovered = count - before
+                        mlog("RECOVER 영역 ${regions.size}곳 → ${recovered}개 추가")
+                    }
+                    if (trail.contains("→")) label += "\n시도: $trail"
+                }
+            }
+            // 새 결과에 없는 옛 번역은 지웁니다.
+            old.forEach { o -> bubbleItems.indexOf(o).takeIf { it >= 0 }?.let { removeBubbleAt(it) } }
+            if (count > 0) {
+                cache.addFirst(Cached("$lang/$mode", shot.width, shot.height, sig, bubbleItems.toList()))
+                while (cache.size > 8) cache.removeLast()
+            }
+            val secs = (SystemClock.elapsedRealtime() - started) / 100 / 10.0
+            toast(if (count == 0) "번역할 글자가 없어요 · ${secs}초\n(버튼을 길게 누르면 다시 번역해요)" else
+                "$label · 말풍선 ${count}개 · ${secs}초 (첫 말풍선 ${if (firstMs < 0) "-" else "${firstMs / 100 / 10.0}초"})" +
+                    if (recovered > 0) "\n놓친 글자 ${recovered}개를 다시 찾아 번역했어요" else "")
+            engine.notices.toList().takeIf { it.isNotEmpty() }?.let { engine.notices.clear(); toast(it.joinToString("\n")) }
+            2000L
+        } catch (e: ApiException) {
+            old.forEach { o -> bubbleItems.indexOf(o).takeIf { it >= 0 }?.let { removeBubbleAt(it) } }
+            engine.notices.toList().takeIf { it.isNotEmpty() }?.let { engine.notices.clear(); toast(it.joinToString("\n")) }
+            when (e.code) {
+                429 -> {
+                    val wait = engine.waitMs()
+                    toast(if (wait > 3600_000L * 30) "지금 쓸 수 있는 모델이 없어요" else "무료 한도를 다 썼어요. 약 ${wait / 60000 + 1}분 뒤 자동으로 이어갑니다")
+                    wait.coerceIn(15_000L, 600_000L)
+                }
+                401, 404 -> { toast(e.message ?: "설정을 확인해 주세요"); setPaused(true); null }
+                599 -> { toast("번역 서버가 응답하지 않아요. 잠시 뒤 다시 시도할게요"); 4000L }
+                else -> { toast("번역 서버 오류 ${e.code}: ${e.message}"); 15_000L }
+            }
+        } catch (e: java.io.IOException) {
+            toast("인터넷 연결이 불안정해요. 잠시 뒤 다시 시도할게요"); 4000L
+        } finally {
+            watcher.cancel()
+            ocr.cancel()
+        }
+    }
+
+    private fun removeBubbleAt(i: Int) {
+        runCatching { wm.removeView(bubbleViews[i]) }
+        bubbleViews.removeAt(i)
+        bubbleRects.removeAt(i)
+        bubbleItems.removeAt(i)
+    }
+
+    // 말풍선이 하나 도착할 때마다 바로 화면에 올립니다. 원문 글자 영역만 덮어 그림이 최대한 보입니다.
+    private fun addBubble(bubble: Bubble) {
+        val view = BubbleView(this, bubble)
+        val screen = wm.maximumWindowMetrics.bounds
+        val box = bubble.box
+        val width = view.boxWidth
+        val height = view.boxHeight
+        view.setOnClickListener { it.visibility = View.INVISIBLE } // 누르면 원문 보기
+        val spot = place(Rect(box.centerX() - width / 2, box.centerY() - height / 2, box.centerX() + width / 2, box.centerY() + height / 2), screen.width(), screen.height())
+        val lp = params(width, height).apply { x = spot.left; y = spot.top }
+        wm.addView(view, lp)
+        bubbleViews.add(view)
+        bubbleRects.add(Rect(lp.x, lp.y, lp.x + width, lp.y + height))
+        bubbleItems.add(bubble)
+        // 버튼이 말풍선에 가려지지 않게 맨 위로 올립니다.
+        button?.let { val blp = it.layoutParams; wm.removeView(it); wm.addView(it, blp) }
+    }
+
+    private fun overlapArea(a: Rect, b: Rect): Long {
+        val r = Rect(a)
+        return if (r.intersect(b)) r.width().toLong() * r.height() else 0L
+    }
+
+    private fun clearOverlay() {
+        bubbleViews.forEach { runCatching { wm.removeView(it) } }
+        bubbleViews.clear()
+        bubbleRects.clear()
+        bubbleItems.clear()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (projection != null) { clearOverlay(); attachReader() }
+    }
+
+    override fun onDestroy() {
+        running = false
+        scope.cancel()
+        engine.cancel()
+        if (projection != null) stopCapture()
+        handler.removeCallbacks(hideChip)
+        chip?.let { runCatching { wm.removeView(it) } }
+        chip = null
+        finder?.close()
+        offline?.close()
+        captureThread.quitSafely()
+        super.onDestroy()
     }
 
     // 화면 공유를 정리합니다. (설정은 그대로 둡니다)
@@ -461,414 +702,6 @@ class OverlayService : Service() {
         return Rect(lp.x, lp.y, lp.x + lp.width, lp.y + lp.height).apply { inset(-dp(8), -dp(8)) }
     }
 
-    private fun startLoop() {
-        loop?.cancel()
-        loop = scope.launch {
-            var previous: IntArray? = null
-            var done: IntArray? = null
-            var stable = 0
-            var nextRequest = 0L
-            var staleCount = 0
-            var sigFrame: Bitmap? = null
-            var sigCache: IntArray? = null
-            var beat = 0L
-            mlog("loop 시작 mode=$mode lang=$lang")
-            while (isActive) {
-              try {
-                delay(150)
-                if (SystemClock.elapsedRealtime() - beat > 5000) {
-                    beat = SystemClock.elapsedRealtime()
-                    mlog("상태: frame=${frame?.let { "${it.width}x${it.height}" }} stable=$stable done=${done != null} paused=$paused bubbles=${bubbleViews.size} next=${nextRequest - beat}")
-                }
-                // 시작 직후 첫 화면이 안 들어오는 경우를 대비합니다. 화면이 안 바뀌면 캡처가 멈춰 있을 수 있어서, 프레임이 없으면 캡처를 다시 연결합니다.
-                if (frame == null && SystemClock.elapsedRealtime() - frameCheckedAt > 1500) {
-                    frameCheckedAt = SystemClock.elapsedRealtime()
-                    runCatching { attachReader() }
-                    if (SystemClock.elapsedRealtime() - startedAt > 4000) toast("화면을 가져오는 중이에요…")
-                }
-                if (reset) {
-                    reset = false
-                    done = null
-                    stable = 0
-                    nextRequest = 0L
-                    staleCount = 0
-                    if (force && bubbleItems.isNotEmpty()) oldBubbles.addAll(bubbleItems) else clearOverlay()
-                }
-                val shot = frame ?: continue
-                // 화면이 그대로면 같은 프레임이므로 다시 계산하지 않습니다. 계산은 UI 스레드 밖에서 합니다.
-                val now = if (shot === sigFrame && sigCache != null) sigCache!! else
-                    withContext(Dispatchers.Default) { signature(shot) }.also { sigFrame = shot; sigCache = it }
-                val moving = previous?.let { changed(it, now, shot.width, shot.height) } ?: true
-                previous = now
-                // 페이지가 넘어가면 대부분의 칸이 바뀝니다. 고해상도 로딩 같은 작은 변화는 같은 페이지로 봅니다.
-                // 페이지를 넘기면 보통 절반 넘는 칸이 바뀝니다. 광고·로딩·안내 칩 같은 작은 변화로 번역을 지우지 않도록 25%를 기준으로 합니다.
-                val ratio = done?.let { changeRatio(it, now, shot.width, shot.height) }
-                // Keep the last translated frame as the anchor: small scrolls accumulate.
-                val fresh = ratio == null || ratio > 0.12f
-                // 화면이 넘어가면 이전 번역을 바로 지웁니다.
-                if (fresh && bubbleViews.isNotEmpty() && oldBubbles.isEmpty()) {
-                    mlog("CLEAR 화면 바뀜 ${"%.2f".format(ratio ?: 1f)} 말풍선 ${bubbleViews.size}개")
-                    clearOverlay()
-                    done = null
-                    stable = 0
-                    continue
-                }
-                stable = if (moving) 0 else stable + 1
-                // 화면이 멈췄고 새 내용일 때만 번역합니다.
-                if (stable < 1 || !fresh || SystemClock.elapsedRealtime() < nextRequest) continue
-                val crop = cropRect(shot)
-
-                // 1) 이미 번역한 페이지면 요청 없이 바로 보여줍니다.
-                val hit = cache.firstOrNull { it.lang == lang && it.mode == mode && it.width == shot.width && it.height == shot.height && !changed(it.sig, now, shot.width, shot.height, 0.015f) }
-                if (hit != null && !force) {
-                    hit.bubbles.forEach { runCatching { addBubble(it) } }
-                    done = now
-                    toast("저장해 둔 번역을 보여줬어요 · 요청 없음")
-                    continue
-                }
-                val engine = cloud ?: continue
-                val forced = force
-                force = false
-                nextRequest = SystemClock.elapsedRealtime() + 2000
-                button?.text = "…"
-                try {
-                  coroutineScope {
-                    // 번역하는 동안 페이지가 넘어가면, 기다리지 않고 바로 이 번역을 멈추고 새 페이지로 넘어갑니다.
-                    val watcher = launch {
-                        var checked: Bitmap? = null
-                        var changedFrames = 0
-                        while (true) {
-                            delay(350)
-                            val latest = frame ?: continue
-                            if (latest === checked || latest === shot) continue
-                            checked = latest
-                            val sig = withContext(Dispatchers.Default) { signature(latest) }
-                            val r = changeRatio(now, sig, shot.width, shot.height)
-                            changedFrames = if (r > 0.18f) changedFrames + 1 else 0
-                            if (changedFrames >= 2) { mlog("STALE 번역 중 화면 바뀜 ${"%.2f".format(r)}"); throw Stale() }
-                        }
-                    }
-                  try {
-                  try {
-                    val started = SystemClock.elapsedRealtime()
-                    var count = 0
-                    var ocrMs = -1L
-                    var firstMs = -1L
-                    val collected = mutableListOf<Bubble>()
-
-                    // 2) 기기에서 글자를 찾습니다. 빠름·정확 모드는 글자 인식과 번역 요청을 동시에 시작해 시간을 줄입니다.
-                    //    자동 모드는 글자 인식 결과로 빈 페이지를 건너뛰고 모델을 고르기 때문에 먼저 합니다.
-                    val local = offline
-                    val useOffline = mode == "offline" ||
-                        (local != null && (!engine.hasUsable() || engine.nextAvailable() > SystemClock.elapsedRealtime()))
-                    val parallel = !useOffline && (mode == "fast" || mode == "quality")
-                    liveItems = null
-                    scope.launch { engine.preEncode(shot, crop) } // 글자 인식과 동시에 이미지를 미리 압축
-                    scope.launch { engine.warmUp() } // 서버 연결도 미리 열어 둡니다
-                    // 페이지가 넘어가 이 번역이 취소되면 글자 인식도 같이 멈추도록, 이 번역의 하위 작업으로 둡니다.
-                    // 글자 인식을 두 번에 나눕니다: ① 화면 전체를 빠르게 한 번 읽어 바로 번역 요청을 시작하고,
-                    // ② 작은 글씨까지 확대해 읽는 정밀 인식은 그동안 뒤에서 돌려, 말풍선 위치 맞추기와 빠진 글자 보충에 씁니다.
-                    val own = ownRects()
-                    suspend fun read(quick: Boolean): List<OcrItem>? = try {
-                        withContext(Dispatchers.Default) { scanner?.scan(shot, crop, quick) }
-                            ?.filter { o -> own.none { it.contains(o.box.centerX(), o.box.centerY()) && heavyOverlap(it, o.box) } }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        toast("글자 인식 실패: ${e.javaClass.simpleName} ${e.message}")
-                        null
-                    }
-                    val ocrJob = async {
-                        read(true).also {
-                            if (liveItems == null) liveItems = it
-                            ocrMs = SystemClock.elapsedRealtime() - started
-                            mlog("OCR(빠른) ${it?.size ?: 0}개 ${ocrMs}ms")
-                            it?.forEachIndexed { i, o -> mlog("OCR#${i + 1} '${o.source}' [${o.furigana}] ${o.box.toShortString()} g=${o.glyph} v=${o.vertical}") }
-                        }
-                    }
-                    val fullJob = async {
-                        ocrJob.join() // 같은 인식기를 쓰므로 빠른 인식이 끝난 뒤 시작합니다
-                        read(false).also {
-                            if (it != null) liveItems = it
-                            mlog("OCR(정밀) ${it?.size ?: 0}개 ${SystemClock.elapsedRealtime() - started}ms")
-                            it?.forEachIndexed { i, o -> mlog("OCR+#${i + 1} '${o.source}' [${o.furigana}] ${o.box.toShortString()} g=${o.glyph}") }
-                        }
-                    }
-                    var items: List<OcrItem>? = null
-                    if (!parallel) {
-                        items = ocrJob.await()
-                        // 빠른 인식에서 글자가 없으면 정밀 인식 결과까지 보고 판단합니다. (작은 글씨만 있는 장면)
-                        if (items != null && items.isEmpty()) items = fullJob.await()
-                        if (items != null && items.isEmpty() && !forced && (useOffline || !engine.hasVisionUsable())) {
-                            done = now
-                            toast("글자를 찾지 못해 건너뛰었어요 · 요청 없음\n(버튼을 길게 누르면 강제로 번역해요)")
-                            return@coroutineScope
-                        }
-                    }
-                    // 그림을 보지 못하는 번역(다른 서비스·오프라인)은 글자 인식 결과가 전부라서 정밀 인식 결과를 씁니다.
-                    val itemsOf: suspend () -> List<OcrItem> = { (fullJob.await() ?: ocrJob.await()).orEmpty() }
-                    val tier = when (mode) {
-                        "fast" -> Tier.LIGHT
-                        "quality" -> Tier.STRONG
-                        else -> if (items != null) OcrScanner.tierFor(items, lang) else Tier.STRONG
-                    }
-                    val scene = if (mode == "auto") (if (tier == Tier.LIGHT) "단순한 장면" else "복잡한 장면") else ""
-
-                    var recovering = false
-                    // Coverage is directional: a tiny overlap with a neighbouring bubble is not a translation.
-                    fun covered(item: OcrItem): Boolean {
-                        val area = item.box.width().toLong() * item.box.height()
-                        return area > 0 && collected.any { b ->
-                            b.text.isNotBlank() && b.box.contains(item.box.centerX(), item.box.centerY()) &&
-                                overlapArea(item.box, b.box) * 10 >= area * 8
-                        }
-                    }
-                    val sink: suspend (Bubble) -> Unit = sink@{ raw ->
-                        // 모델이 알려 준 위치는 약간 어긋날 수 있어서, 기기가 찾은 글자 영역까지 넓혀 원문이 삐져나오지 않게 합니다.
-                        val bubble = if (recovering) raw else snap(raw, liveItems)
-                        if (oldBubbles.isNotEmpty()) {
-                            val same = bubbleItems.indexOfFirst { it in oldBubbles && sameText(it.text, bubble.text) &&
-                                (heavyOverlap(it.box, bubble.box) || near(it.box, bubble.box, 1.0)) }
-                            if (same >= 0) {
-                                // 번역이 같으면 그대로 둡니다. (다시 그리지 않음)
-                                val kept = bubbleItems[same]
-                                oldBubbles.remove(kept)
-                                collected.add(kept)
-                                count++
-                                if (firstMs < 0) firstMs = SystemClock.elapsedRealtime() - started
-                                mlog("KEEP '${kept.text}'")
-                                return@sink
-                            }
-                            // 같은 자리의 번역이 달라졌으면 옛것을 지우고 새것으로 바꿉니다.
-                            bubbleItems.indices.filter { bubbleItems[it] in oldBubbles && heavyOverlap(bubbleItems[it].box, bubble.box) }
-                                .sortedDescending().forEach { i ->
-                                    mlog("CHANGE '${bubbleItems[i].text}' -> '${bubble.text}'")
-                                    oldBubbles.remove(bubbleItems[i])
-                                    removeBubbleAt(i)
-                                }
-                        }
-                        // 화면의 상당 부분을 덮는 비정상적으로 큰 상자는 그리지 않습니다.
-                        val tooBig = bubble.box.width().toLong() * bubble.box.height() > 0.18 * shot.width * shot.height ||
-                            ownRects().any { heavyOverlap(it, bubble.box) } // 앱의 안내 칩·버튼 글자를 번역한 것
-                        val dupAt = if (tooBig) -1 else if (!recovering) duplicateOf(bubble) else bubbleItems.indexOfFirst { existing ->
-                            val area = bubble.box.width().toLong() * bubble.box.height()
-                            val existingArea = existing.box.width().toLong() * existing.box.height()
-                            val overlap = overlapArea(existing.box, bubble.box)
-                            area > 0 && existingArea > 0 && overlap * 10 >= area * 8 &&
-                                overlap * 10 >= existingArea * 6
-                        }
-                        // 이미 붙은 번역 상자와 크게 겹치면(작은 쪽의 40% 넘게) 새 상자를 붙이지 않습니다.
-                        // 겹쳐 쌓인 상자는 둘 다 읽을 수 없게 됩니다. 먼저 온(위치를 확인한) 번역을 남깁니다.
-                        val clash = if (tooBig || dupAt >= 0) -1 else bubbleItems.indexOfFirst { existing ->
-                            if (existing in oldBubbles) return@indexOfFirst false
-                            val a1 = bubble.box.width().toLong() * bubble.box.height()
-                            val a2 = existing.box.width().toLong() * existing.box.height()
-                            minOf(a1, a2) > 0 && overlapArea(existing.box, bubble.box) * 10 > minOf(a1, a2) * 4
-                        }
-                        if (clash >= 0) { mlog("SKIP 겹침 '${bubble.text}' ~ '${bubbleItems[clash].text}'"); return@sink }
-                        if (tooBig) mlog("SKIP 너무 큼 '${bubble.text}' ${bubble.box.toShortString()}")
-                        else if (dupAt >= 0) mlog("SKIP 중복 '${bubble.text}' ~ '${bubbleItems[dupAt].text}'")
-                        if (!tooBig && dupAt < 0) {
-                            mlog("ADD '${bubble.text}' ${bubble.box.toShortString()} g=${bubble.glyph} v=${bubble.vertical} (모델 ${raw.box.toShortString()})")
-                            try {
-                                addBubble(bubble)
-                                count++
-                                if (firstMs < 0) firstMs = SystemClock.elapsedRealtime() - started
-                                collected.add(bubble)
-                            } catch (e: Exception) {
-                                toast("표시 오류: ${e.javaClass.simpleName} ${e.message}")
-                            }
-                        }
-                    }
-
-                    // 3) 번역: 온라인 모델을 장면에 맞게 고르고, 한도가 다 차면 오프라인으로 넘어갑니다.
-                    var label = ""
-                    var trail = ""
-                    if (useOffline) {
-                        if (local == null) throw ApiException(404, "오프라인 모델이 없어요. 앱에서 먼저 받아 주세요")
-                        label = "오프라인(Gemma 4)"
-                        local.translate(itemsOf(), sink)
-                    } else {
-                        try {
-                            engine.translate(shot, crop, itemsOf, tier, sink, hints = items)
-                            label = engine.lastModel
-                            trail = engine.lastTrail
-                        } catch (e: ApiException) {
-                            val fallback = itemsOf()
-                            if ((e.code == 429 || e.code == 401 || e.code == 599) && local != null && !fallback.isNullOrEmpty()) {
-                                toast(if (e.code == 599) "인터넷이 불안정해서 오프라인 번역으로 바꿉니다" else "무료 한도를 다 써서 오프라인 번역으로 바꿉니다")
-                                clearOverlay()
-                                collected.clear()
-                                count = 0
-                                label = "오프라인(Gemma 4)"
-                                local.translate(fallback, sink)
-                            } else throw e
-                        }
-                    }
-                    // 4) 모델이 빠뜨린 글자가 없는지 기기가 찾은 글자와 대조해, 빠진 곳만 다시 번역합니다.
-                    if (parallel) items = ocrJob.await()
-                    // 빠진 글자 찾기와 상자 넓히기는 작은 글씨까지 읽은 정밀 인식 결과로 합니다.
-                    val ready = if (items != null || parallel) (fullJob.await() ?: items) else items
-                    // Never hide an unverified neighbouring line by merely expanding a translated box.
-                    // Reconcile every OCR candidate, including short lines, in bounded batches.
-                    val candidates = ready.orEmpty()
-                    recovering = true
-                    try {
-                        // A detector cannot recover text that it never detected. Independently inspect
-                        // overlapping high-resolution regions, even when full-page OCR reported zero.
-                        // 요청 수를 아낍니다: 무료 한도는 분당 몇 번뿐이라, 페이지마다 요청을 여러 번 보내면 2~3페이지 만에 한도에 걸려
-                        // 느려지고 가벼운 모델로 밀려납니다. ① 빠진 줄을 한 번에 묶어 보충하고 ② 그래도 남은 줄이 있는 쪽 절반만
-                        // 확대해서 다시 봅니다. (본 번역이 다 덮었으면 추가 요청은 없습니다)
-                        var pending = candidates.filterNot(::covered)
-                        if (pending.isNotEmpty()) {
-                            mlog("COVERAGE pass=1 pending=${pending.size} total=${candidates.size}: " + pending.joinToString(" | ") { it.source })
-                            val pick = pending.sortedByDescending { it.glyph.toLong() * it.source.length }.take(16).sortedBy { candidates.indexOf(it) }
-                            try {
-                                if (label == "오프라인(Gemma 4)" && local != null) local.translate(pick, sink)
-                                else engine.translate(shot, crop, { pick }, Tier.STRONG, sink, hybridOnly = true, maxTries = 2, hints = pick)
-                            } catch (e: CancellationException) { throw e } catch (e: Stale) { throw e } catch (e: Exception) {
-                                mlog("COVERAGE recovery failed ${e.javaClass.simpleName}")
-                            }
-                            pending = candidates.filterNot(::covered)
-                        }
-                        if (pending.isNotEmpty() && !useOffline && engine.hasVisionUsable()) {
-                            val tiles = if (crop.height() >= crop.width()) {
-                                val mid = crop.centerY(); val pad = crop.height() / 10
-                                listOf(Rect(crop.left, crop.top, crop.right, mid + pad), Rect(crop.left, mid - pad, crop.right, crop.bottom))
-                            } else {
-                                val mid = crop.centerX(); val pad = crop.width() / 10
-                                listOf(Rect(crop.left, crop.top, mid + pad, crop.bottom), Rect(mid - pad, crop.top, crop.right, crop.bottom))
-                            }
-                            for ((index, tile) in tiles.withIndex()) {
-                                val here = pending.filter { tile.contains(it.box.centerX(), it.box.centerY()) && !covered(it) }
-                                if (here.isEmpty() || !engine.hasVisionUsable()) continue
-                                val before = collected.size
-                                try {
-                                    // 확대한 절반 화면 + 그 안에서 아직 번역되지 않은 줄을 힌트로 줍니다.
-                                    engine.translate(shot, tile, { here }, Tier.STRONG, sink, maxTries = 2, hints = here)
-                                    mlog("VISION_TILE index=${index + 1} hints=${here.size} added=${collected.size - before}")
-                                } catch (e: CancellationException) { throw e } catch (e: Stale) { throw e } catch (e: Exception) {
-                                    mlog("VISION_TILE failed ${e.javaClass.simpleName}")
-                                }
-                            }
-                        }
-                    } finally { recovering = false }
-                    val unresolved = candidates.count { !covered(it) }
-                    mlog("COVERAGE total=${candidates.size} unresolved=$unresolved")
-                    if (oldBubbles.isNotEmpty()) {
-                        // 새 결과에 없는 옛 말풍선만 지웁니다.
-                        bubbleItems.indices.filter { bubbleItems[it] in oldBubbles }.sortedDescending().forEach { removeBubbleAt(it) }
-                        oldBubbles.clear()
-                    }
-                    done = now
-                    staleCount = 0
-                    if (collected.isNotEmpty() && unresolved == 0) {
-                        cache.addFirst(Cached(lang, mode, shot.width, shot.height, now, collected.toList()))
-                        while (cache.size > 6) cache.removeLast()
-                    }
-                    toast("$label · ${if (scene.isEmpty()) "" else "$scene · "}말풍선 ${count}개 · ${(SystemClock.elapsedRealtime() - started) / 100 / 10.0}초" +
-                        "\n글자 인식 ${if (ocrMs < 0) "-" else "${ocrMs / 100 / 10.0}초"} · 첫 말풍선 ${if (firstMs < 0) "-" else "${firstMs / 100 / 10.0}초"}" +
-                        // 앞 모델이 실패해 다음 모델로 넘어갔다면 그 이유를 보여줍니다. (429=한도, 503=서버 혼잡, 시간초과 등)
-                        (if (trail.contains("→")) "\n시도: $trail" else "") +
-                        (if (unresolved > 0) "\n미확인 OCR 영역 ${unresolved}개 · 길게 눌러 다시 번역" else ""))
-                } catch (e: Stale) {
-                    staleCount++
-                    if (staleCount >= 2) toast("화면이 멈추면 새 장면을 번역해요")
-                    clearOverlay()
-                    done = null
-                    nextRequest = SystemClock.elapsedRealtime() + 1000
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: ApiException) {
-                    when (e.code) {
-                        429 -> {
-                            val wait = ((engine.nextAvailable() - SystemClock.elapsedRealtime()) / 60000).coerceAtLeast(1)
-                            toast(if (wait > 100000) "지금 쓸 수 있는 모델이 없어요" else
-                                "모든 무료 모델의 한도를 사용했어요. 약 ${wait / 60}시간 ${wait % 60}분 뒤 자동으로 이어갑니다")
-                            nextRequest = minOf(engine.nextAvailable(), SystemClock.elapsedRealtime() + 600000)
-                                .coerceAtLeast(SystemClock.elapsedRealtime() + 20000)
-                        }
-                        401, 404 -> {
-                            toast(e.message ?: "설정을 확인해 주세요")
-                            setPaused(true)
-                        }
-                        599 -> {
-                            toast("인터넷 연결이 불안정해요. 잠시 뒤 다시 시도할게요")
-                            nextRequest = SystemClock.elapsedRealtime() + 4000
-                        }
-                        else -> {
-                            toast("번역 서버 오류 ${e.code}: ${e.message}")
-                            nextRequest = SystemClock.elapsedRealtime() + 15000
-                        }
-                    }
-                } catch (e: java.io.IOException) {
-                    toast("인터넷 연결이 불안정해요. 잠시 뒤 다시 시도할게요")
-                    nextRequest = SystemClock.elapsedRealtime() + 4000
-                } catch (e: Exception) {
-                    toast("번역 실패: ${e.javaClass.simpleName} ${e.message}")
-                    nextRequest = SystemClock.elapsedRealtime() + 15000
-                } finally {
-                    // 다시 번역이 도중에 끝나도(오류·취소) 옛 말풍선 표시는 남기되, 비교 대기 상태는 풉니다.
-                    oldBubbles.clear()
-                    // 키 오류 같은 알림은 결과 메시지와 함께 보여줍니다.
-                    runCatching {
-                        val st = engine.saveState()
-                        val p = getSharedPreferences("models", MODE_PRIVATE)
-                        if (st != p.getString("state", "")) p.edit().putString("state", st).putLong("at", System.currentTimeMillis()).apply()
-                    }
-                    val notes = engine.takeNotices()
-                    if (notes.isNotEmpty()) toast(notes.joinToString("\n") + "\n" + lastStatus)
-                    button?.text = if (paused) "▶" else "Ⅱ"
-                }
-                  } finally { watcher.cancel() }
-                  }
-                } catch (e: Stale) {
-                    // 번역 도중 페이지가 넘어감: 이전 말풍선을 지우고 바로 새 페이지를 시작합니다.
-                    staleCount++
-                    clearOverlay()
-                    done = null
-                    nextRequest = SystemClock.elapsedRealtime() + 300
-                    button?.text = if (paused) "▶" else "Ⅱ"
-                }
-              } catch (e: CancellationException) {
-                throw e
-              } catch (e: Exception) {
-                // 예상 못 한 오류로 번역 루프가 조용히 멈추는 일이 없게 합니다.
-                toast("내부 오류: ${e.javaClass.simpleName} ${e.message}")
-                button?.text = if (paused) "▶" else "Ⅱ"
-                delay(1500)
-              }
-            }
-        }
-    }
-
-    private fun snap(b: Bubble, items: List<OcrItem>?): Bubble {
-        if (items.isNullOrEmpty()) return b
-        val area = Rect(b.box).apply { inset(-b.box.width() / 10, -b.box.height() / 10) }
-        val near = items.filter { area.contains(it.box.centerX(), it.box.centerY()) }
-        if (near.isEmpty()) return b
-        // 이웃한 다른 말풍선의 글자까지 합쳐져 상자가 커지지 않게, 모델이 가리킨 곳과 가장 많이 겹치는 한 덩어리만 씁니다.
-        val groups = OcrScanner.clusters(near)
-        fun unionOf(c: List<OcrItem>) = Rect(c[0].box).also { u -> c.forEach { u.union(it.box) } }
-        val best = groups.maxBy { c ->
-            val u = unionOf(c)
-            if (u.intersect(b.box)) u.width().toLong() * u.height() else 0L
-        }
-        // 후리가나 때문에 줄 사이가 벌어져 한 말풍선이 여러 덩어리로 나뉜 경우, 모델 상자 안에 중심이 있는 덩어리는 모두 함께 덮습니다.
-        val inside = groups.filter { c -> c === best || unionOf(c).let { b.box.contains(it.centerX(), it.centerY()) } }.flatten()
-        // 원문 글자가 있는 자리만 정확히 덮습니다. 모델이 준 위치가 훨씬 넓으면 그림을 가리지 않게 글자 영역을 씁니다.
-        val union = Rect(inside[0].box)
-        inside.forEach { union.union(it.box) }
-        val modelArea = b.box.width().toLong() * b.box.height()
-        val textArea = union.width().toLong() * union.height()
-        // 글자 인식이 일부만 읽었다고 보이면(모델 상자의 30% 미만) 모델이 알려 준 상자를 그대로 씁니다.
-        val pageArea = (frame?.width ?: 1080).toLong() * (frame?.height ?: 2400)
-        if (textArea * 10 < modelArea && modelArea < pageArea / 10) return b
-        if (modelArea <= textArea * 1.6) union.union(b.box)
-        val glyphs = inside.map { it.glyph }.sorted()
-        return Bubble(union, b.text, glyphs[glyphs.size / 2], inside.count { it.vertical } * 2 > inside.size, inside[0].background)
-    }
-
     private fun setPaused(value: Boolean) {
         paused = value
         refreshNotification()
@@ -954,35 +787,6 @@ class OverlayService : Service() {
         wm.addView(view, lp)
     }
 
-    // 말풍선이 하나 도착할 때마다 바로 화면에 올립니다. 원문 글자 영역만 덮어 그림이 최대한 보입니다.
-    private fun addBubble(bubble: Bubble) {
-        val view = BubbleView(this, bubble)
-        val screen = wm.maximumWindowMetrics.bounds
-        val box = bubble.box
-        val width = view.boxWidth
-        val height = view.boxHeight
-        view.setOnClickListener { it.visibility = View.INVISIBLE } // 누르면 원문 보기
-        val spot = place(
-            Rect(box.centerX() - width / 2, box.centerY() - height / 2,
-                box.centerX() + width / 2, box.centerY() + height / 2),
-            screen.width(), screen.height()
-        )
-        val lp = params(width, height).apply {
-            x = spot.left
-            y = spot.top
-        }
-        wm.addView(view, lp)
-        bubbleViews.add(view)
-        bubbleRects.add(Rect(lp.x, lp.y, lp.x + width, lp.y + height))
-        bubbleItems.add(bubble)
-        // 버튼이 말풍선에 가려지지 않게 맨 위로 올립니다.
-        button?.let {
-            val blp = it.layoutParams
-            wm.removeView(it)
-            wm.addView(it, blp)
-        }
-    }
-
     private fun overlapArea(a: Rect, b: Rect): Long {
         val r = Rect(a)
         return if (r.intersect(b)) r.width().toLong() * r.height() else 0L
@@ -1024,14 +828,6 @@ class OverlayService : Service() {
         return if (bestCost * 4 > w.toLong() * h) clamp(want) else best
     }
 
-    private fun clearOverlay() {
-        bubbleViews.forEach { wm.removeView(it) }
-        bubbleViews.clear()
-        bubbleRects.clear()
-        bubbleItems.clear()
-        oldBubbles.clear()
-    }
-
     // 토스트는 금방 사라져서, 상태를 화면 위쪽에 잠시 띄웁니다. (터치는 통과)
     private var chip: TextView? = null
     private val hideChip = Runnable {
@@ -1044,7 +840,6 @@ class OverlayService : Service() {
 
     private fun toast(s: String) {
         mlog("TOAST $s")
-        lastStatus = s
         handler.removeCallbacks(hideChip)
         val view = chip ?: TextView(this).apply {
             textSize = 12f
@@ -1066,26 +861,4 @@ class OverlayService : Service() {
         }
         view.text = s
         handler.postDelayed(hideChip, 10000)
-    }
-
-    override fun onConfigurationChanged(newConfig: Configuration) {
-        super.onConfigurationChanged(newConfig)
-        if (projection != null) {
-            clearOverlay()
-            attachReader()
-        }
-    }
-
-    override fun onDestroy() {
-        running = false
-        scope.cancel()
-        if (projection != null) stopCapture()
-        handler.removeCallbacks(hideChip)
-        chip?.let { runCatching { wm.removeView(it) } }
-        chip = null
-        scanner?.close()
-        offline?.close()
-        captureThread.quitSafely()
-        super.onDestroy()
-    }
-}
+    }}

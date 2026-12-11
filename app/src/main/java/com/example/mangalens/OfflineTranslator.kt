@@ -12,7 +12,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
- * 인터넷 없이 기기 안에서만 번역합니다. (번역: Gemma 4 / LiteRT-LM, 글자 인식은 OcrScanner가 맡습니다.)
+ * 인터넷 없이 기기 안에서만 번역합니다. (번역: Gemma 4 / LiteRT-LM, 글자 인식은 TextFinder가 맡습니다.)
  */
 class OfflineTranslator(private val context: Context, private val modelPath: String) {
     @Volatile var lang = "ja"

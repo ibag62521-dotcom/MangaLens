@@ -216,11 +216,11 @@ class MainActivity : Activity() {
         }
 
     private fun modeText(mode: String) = when (mode) {
-        "fast" -> "가벼운 모델부터 써서 빨라요."
-        "quality" -> "성능 좋은 모델부터 써서 정확해요."
+        "fast", "auto" -> "빠르고 한도가 넉넉한 모델부터 써요. 한 번 번역한 페이지는 저장해 둬요."
+        "quality" -> "큰 모델부터 써서 더 정확하지만 조금 느려요."
         "offline" -> "인터넷·API 키 없이 기기 안에서만 번역해요."
-        else -> "장면에 맞는 모델을 알아서 골라요. 글자 없는 장면은 건너뛰고, 본 페이지는 저장해 둬요."
-    } + if (mode == "offline") "" else "\n한도가 차면 다음 키·모델, 그다음 오프라인 모델로 자동으로 넘어가요."
+        else -> ""
+    } + if (mode == "offline") "" else "\n놓친 글자는 그 부분만 확대해 한 번 더 번역해요. 한도가 차면 다음 키·모델로 넘어가요."
 
     private fun statusRow(): LinearLayout {
         val running = OverlayService.running
@@ -290,7 +290,7 @@ class MainActivity : Activity() {
         // 번역 설정
         add(section("원본 언어", segmentRow("lang", "ja", listOf("ja" to "일본어", "en" to "영어"))), 28)
         val modeDesc = caption(modeText(prefs.getString("mode", "auto") ?: "auto"))
-        add(section("번역 모드", segmentRow("mode", "auto", listOf("auto" to "자동", "fast" to "빠름", "quality" to "정확", "offline" to "오프라인")) {
+        add(section("번역 모드", segmentRow("mode", "auto", listOf("auto" to "빠름", "quality" to "정확", "offline" to "오프라인")) {
             modeDesc.animate().alpha(0f).setDuration(100).withEndAction {
                 modeDesc.text = modeText(it)
                 modeDesc.animate().alpha(1f).setDuration(180).start()
@@ -313,33 +313,6 @@ class MainActivity : Activity() {
             startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://aistudio.google.com/apikey")))
         })), 12)
 
-        val others = listOf(
-            Triple("key_groq", "Groq", "console.groq.com/keys"),
-            Triple("key_mistral", "Mistral", "console.mistral.ai/api-keys"),
-            Triple("key_openrouter", "OpenRouter", "openrouter.ai/keys")
-        )
-        val hasOther = others.any { !prefs.getString(it.first, "").isNullOrBlank() }
-        val otherBox = section("다른 서비스 키 (선택)",
-            group(*others.map { (pref, name, _) ->
-                fieldRow(name, prefs.getString(pref, "").orEmpty(), "키를 붙여 넣으세요") { prefs.edit().putString(pref, it).apply() }
-            }.toTypedArray()),
-            caption("발급: " + others.joinToString("\n") { "${it.second}  ${it.third}" })
-        ).apply { visibility = if (hasOther) View.VISIBLE else View.GONE }
-        val toggleText = { open: Boolean -> if (open) "다른 서비스 키 접기" else "다른 서비스 키 추가" }
-        val toggle = actionRow(toggleText(hasOther), p.blue) {}
-        toggle.setOnClickListener {
-            val open = otherBox.visibility == View.GONE
-            if (open) {
-                otherBox.alpha = 0f
-                otherBox.visibility = View.VISIBLE
-                otherBox.animate().alpha(1f).setDuration(220).start()
-            } else {
-                otherBox.animate().alpha(0f).setDuration(140).withEndAction { otherBox.visibility = View.GONE }.start()
-            }
-            toggle.text = toggleText(open)
-        }
-        add(section(null, group(toggle)), 12)
-        add(otherBox, 12)
 
         add(section("사용 방법", group(textRow(label(
             "1. 번역 시작을 누르고 권한을 허용해요\n2. '전체 화면' 공유를 선택해요\n3. 만화를 열면 자동으로 번역해요\n4. 떠 있는 버튼을 누르면 일시정지·재개, 길게 누르면 이 장면을 강제로 번역해요\n5. 일시정지하면 원문이 보여요",
@@ -497,8 +470,7 @@ class MainActivity : Activity() {
 
     private fun start() {
         val mode = prefs.getString("mode", "auto")
-        val hasKey = prefs.getString("e2e_mock", "") == "1" || listOf("key", "key_groq", "key_mistral", "key_openrouter")
-            .any { !prefs.getString(it, "").isNullOrBlank() }
+        val hasKey = prefs.getString("e2e_mock", "") == "1" || !prefs.getString("key", "").isNullOrBlank()
         if (mode == "offline" && !modelReady()) {
             Toast.makeText(this, "오프라인 모델을 먼저 받아 주세요", Toast.LENGTH_LONG).show()
             return
