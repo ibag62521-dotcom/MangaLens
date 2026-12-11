@@ -111,7 +111,8 @@ for URL in $URL; do
   for i in $(seq 2 $PAGES); do
     case "$URL" in
       *pocket.shonenmagazine*) adb shell input swipe 540 1700 540 700 600 ;;
-      *) if [ "$i" = 2 ]; then adb shell input tap 80 1300; else adb shell input swipe 540 1700 540 700 600; fi ;;
+      # 오른쪽→왼쪽으로 넘기는 뷰어: 화면 왼쪽을 누르면 다음 쪽입니다.
+      *) adb shell input tap 80 1300 ;;
     esac
     sleep 8
     shot "site${n}-p${i}-a-original"
