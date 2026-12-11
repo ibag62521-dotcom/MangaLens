@@ -407,6 +407,9 @@ class MangaTranslator {
             (all panels, every corner) and make sure no bubble is missing.
             What to ignore: furigana (tiny kana beside kanji), the status bar, browser/app menus and buttons, page numbers,
             Korean text, and meaningless decorative marks without readable text.
+            The screenshot is often a web or app manga viewer: translate ONLY text drawn inside the manga artwork itself.
+            Skip everything around it: the website's own episode title and date under the page, toolbars (拡大, 全画面, 移動, ヨコ読み),
+            share/comment/like buttons, app-install banners, ads and menus. Text on a cover or promo image counts as artwork.
 
             Quality rules:
             - Read the whole page first. Decide who is speaking to whom (age, gender, closeness) and use a consistent speech level.
