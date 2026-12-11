@@ -369,7 +369,9 @@ class GeminiPages(private val log: (String) -> Unit = {}) {
         You are a professional manga translator. ${if (n > 1) "These $n images are zoomed parts" else "This image is a zoomed part"} of a $source manga page.
         Translate every piece of $source comic text visible in ${if (n > 1) "each image" else "the image"} into Korean: bubbles, narration,
         lettering on the art, readable sound effects. Text cut off at the image edge: translate only if you can read it fully.
-        Ignore furigana, Korean text and the reader app's buttons.
+        Ignore furigana and Korean text. Also ignore everything that is not part of the comic artwork: the reader website or app
+        (toolbars, buttons, menus, page counters, episode titles, dates, comments), app-install or store banners (Google Play,
+        company names), logos and ads. If the only text in an image is such UI, output nothing for that image.
 
         ${rules()}
         ${extras()}
