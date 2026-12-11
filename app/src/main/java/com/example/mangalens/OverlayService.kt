@@ -388,6 +388,7 @@ class OverlayService : Service() {
             val useOffline = mode == "offline" || (!mock && offline != null && (!engine.usable() || engine.waitMs() > 0))
             var label: String
             var recovered = 0
+            var incomplete = false
             when {
                 mock -> {
                     // 자동 점검(에뮬레이터) 전용: 번역 서버 없이 인식·배치·표시만 확인합니다.
@@ -415,26 +416,39 @@ class OverlayService : Service() {
                     val missed = board.uncovered(all, lang).filter { l ->
                         (zone == null || zone.contains(l.box.cx, l.box.cy)) && norm(l.text) !in notComic
                     }
-                    if (missed.isNotEmpty() && engine.waitMs() == 0L) {
-                        mlog("MISSED ${missed.size}줄: " + missed.joinToString(" | ") { it.text })
-                        val regions = Board.regions(missed, crop.toBox())
+                    // 최대 두 번까지: 놓친 줄이 있는 부분을 확대해 다시 번역합니다.
+                    var pending = missed
+                    var round = 0
+                    while (pending.isNotEmpty() && round < 2) {
+                        round++
+                        if (engine.waitMs() != 0L) { mlog("RECOVER 건너뜀: 모든 모델 한도"); incomplete = true; break }
+                        mlog("MISSED(${round}차) ${pending.size}줄: " + pending.joinToString(" | ") { it.text })
+                        val regions = Board.regions(pending, crop.toBox())
                         val before = count
-                        try {
-                            val hints = regions.map { r -> missed.filter { r.contains(it.box.cx, it.box.cy) }.map { it.text } }
+                        val ok = try {
+                            val hints = regions.map { r -> pending.filter { r.contains(it.box.cx, it.box.cy) }.map { it.text } }
                             stream { c, emit -> engine.recover(regions.map { Picture(encode(shot, it.toRect(), zoom = true), it) }, hints, emit, c) }
-                        } catch (e: ApiException) { mlog("RECOVER 실패 ${e.code} ${e.message}") }
-                        recovered = count - before
-                        mlog("RECOVER 영역 ${regions.size}곳 → ${recovered}개 추가")
-                        // 다시 봤는데도 덮이지 않은 줄은 만화 글자가 아니었던 것(로고·메뉴 등)으로 기억합니다.
-                        board.uncovered(missed, lang).forEach { notComic.add(norm(it.text)) }
+                            true
+                        } catch (e: ApiException) { mlog("RECOVER 실패 ${e.code} ${e.message}"); false }
+                        recovered += count - before
+                        mlog("RECOVER(${round}차) 영역 ${regions.size}곳 → ${count - before}개 추가")
+                        if (!ok) { incomplete = true; break }
+                        val sent = pending.filter { l -> regions.any { it.contains(l.box.cx, l.box.cy) } }
+                        val still = board.uncovered(pending, lang)
+                        // 확대해서 물었는데도 번역이 안 나온 줄은 만화 글자가 아니었던 것(로고·메뉴 등)으로 기억합니다.
+                        // (요청이 실패했거나 아직 묻지 못한 줄은 기억하지 않습니다)
+                        still.filter { it in sent }.forEach { notComic.add(norm(it.text)) }
                         while (notComic.size > 300) notComic.remove(notComic.first())
+                        pending = still.filter { it !in sent }
                     }
+                    if (pending.isNotEmpty()) incomplete = true
                     if (trail.contains("→")) label += "\n시도: $trail"
                 }
             }
             // 새 결과에 없는 옛 번역은 지웁니다.
             old.forEach { o -> bubbleItems.indexOf(o).takeIf { it >= 0 }?.let { removeBubbleAt(it) } }
-            if (count > 0) {
+            // 놓친 글자를 다 처리하지 못한 페이지(한도·오류)는 저장하지 않습니다. 다음에 볼 때 다시 번역합니다.
+            if (count > 0 && !incomplete) {
                 cache.addFirst(Cached("$lang/$mode", shot.width, shot.height, sig, bubbleItems.toList()))
                 while (cache.size > 8) cache.removeLast()
             }

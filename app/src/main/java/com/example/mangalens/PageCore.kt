@@ -427,7 +427,13 @@ class Board(private val screen: Box) {
         // 같은 원문이 이미 올라가 있으면(위·아래 그림이 겹치는 부분에서 두 번 온 것) 하나만 둡니다.
         // 겹치는 상자도 하나만 둡니다. 둘 중 원문 자리가 확인된(sure) 쪽을 남깁니다. 자리가 틀린 상자가 진짜 말풍선 자리를 빼앗지 않게 합니다.
         val key = chars(f.source)
-        val same = if (key.length >= 2) shown.firstOrNull { chars(it.source) == key && (it.box.overlap(f.box) > 0 || !(it.sure && f.sure)) } else null
+        val ko = chars(f.korean)
+        // 같은 원문, 또는 (위치가 확인되지 않은 결과가) 이미 올린 번역과 거의 같은 번역이면 같은 말풍선을 두 번 받은 것입니다.
+        val same = (if (key.length >= 2) shown.firstOrNull { chars(it.source) == key && (it.box.overlap(f.box) > 0 || !(it.sure && f.sure)) } else null)
+            ?: if (!f.sure && ko.length >= 6) shown.firstOrNull { o ->
+                val k2 = chars(o.korean)
+                k2.length >= 6 && (score(f.korean, o.korean) >= 0.75 && ko.length <= k2.length * 1.3 || k2.length >= ko.length && k2.contains(ko.take(6)))
+            } else null
         val clash = same ?: shown.firstOrNull { minOf(it.box.area, f.box.area) > 0 && it.box.overlap(f.box) * 10 > minOf(it.box.area, f.box.area) * 4 }
         if (clash != null) {
             if (!(f.sure && !clash.sure)) return null
