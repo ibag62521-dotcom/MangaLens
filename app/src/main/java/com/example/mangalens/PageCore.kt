@@ -235,12 +235,15 @@ class GeminiPages(private val log: (String) -> Unit = {}) {
             val raw = StringBuilder()
             var count = 0
             var stop = ""
+            var lastLine = ""
             http.inputStream.bufferedReader().use { reader ->
                 while (true) {
                     val line = reader.readLine() ?: break
                     if (!line.startsWith("data:")) continue
                     first.set(true)
+                    lastLine = line.take(400)
                     val chunk = runCatching { JSONObject(line.substring(5).trim()) }.getOrNull() ?: continue
+                    chunk.optJSONObject("error")?.let { stop = "error ${it.optInt("code")} ${it.optString("message").take(80)}" }
                     chunk.optJSONObject("promptFeedback")?.optString("blockReason")?.takeIf { it.isNotEmpty() }?.let { stop = it }
                     val cand = chunk.optJSONArray("candidates")?.optJSONObject(0)
                     cand?.optString("finishReason")?.takeIf { it.isNotEmpty() && it != "STOP" && it != "MAX_TOKENS" }?.let { stop = it }
@@ -258,7 +261,9 @@ class GeminiPages(private val log: (String) -> Unit = {}) {
             }
             // 끊긴 요청은(페이지가 넘어감) 받다 만 결과를 성공으로 치지 않습니다.
             if (call.cancelled.get()) throw InterruptedException()
-            if (stop.isNotEmpty()) { log("응답 멈춤 $model $stop (받은 것 ${count}개)"); if (!brief) throw Stopped(stop) }
+            // 응답이 배열을 다 닫지 못하고 끝났으면(도중에 멈춤) 멈춘 것으로 봅니다.
+            if (stop.isEmpty() && raw.length < 4000 && !raw.trimEnd().endsWith("]")) stop = "끝맺지 못함"
+            if (stop.isNotEmpty()) { log("응답 멈춤 $model $stop (받은 것 ${count}개) 마지막: $lastLine"); if (!brief) throw Stopped(stop) }
             if (count == 0 && !Regex("\\[\\s*]").containsMatchIn(raw)) log("결과 없음 $model: ${raw.take(300)}")
         } finally {
             watchdog.interrupt()
