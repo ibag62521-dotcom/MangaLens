@@ -219,6 +219,8 @@ class OverlayService : Service() {
                     val shot = frame ?: continue
                     val now = if (shot === sigFrame && sigCache != null) sigCache!! else
                         withContext(Dispatchers.Default) { signature(shot) }.also { sigFrame = shot; sigCache = it }
+                    // 화면이 꺼졌거나 거의 검은 화면이면(절전) 아무것도 하지 않고 기다립니다.
+                    if (now.average() < 6) { previous = now; continue }
                     val moving = previous?.let { changed(it, now, shot.width, shot.height) } ?: true
                     previous = now
                     // 마지막으로 번역한 화면과 12% 넘게 다르면 새 장면입니다. (스크롤이 조금씩 쌓여도 잡힙니다)
@@ -588,13 +590,17 @@ class OverlayService : Service() {
         val ignored = (bubbleRects + listOfNotNull(buttonRect(), menuRect()) +
             (if (chip != null) listOf(Rect(0, 0, 100000, dp(110))) else emptyList()))
             .map { Rect(it).apply { inset(-mx, -my) } }
+        // 화면이 어두워지는 것(절전 전 화면 흐려짐)은 페이지가 바뀐 게 아닙니다: 두 화면의 평균 밝기를 맞춘 뒤 비교합니다.
+        val ma = a.average().coerceAtLeast(1.0)
+        val mb = b.average().coerceAtLeast(1.0)
+        val k = if (ma > 12 && mb > 12) ma / mb else 1.0
         var total = 0
         var different = 0
         for (row in 2 until ROWS) for (col in 0 until COLS) {
             val cell = Rect(col * width / COLS, row * height / ROWS, (col + 1) * width / COLS, (row + 1) * height / ROWS)
             if (ignored.any { Rect.intersects(it, cell) }) continue
             total++
-            if (abs(a[row * COLS + col] - b[row * COLS + col]) > 24) different++
+            if (abs(a[row * COLS + col] - b[row * COLS + col] * k) > 24) different++
         }
         return if (total == 0) 0f else different.toFloat() / total
     }
