@@ -1,0 +1,68 @@
+name: Translation quality (sites)
+# 에뮬레이터 없이 빠르게: 실제 만화 사이트를 휴대폰 크기로 찍고, 앱과 같은 번역 코드(PageCore.kt)로 번역해 그림으로 남깁니다.
+on:
+  workflow_dispatch:
+    inputs:
+      urls: { description: "사이트 주소들 (공백 구분)", required: false, default: "" }
+      pages: { description: "사이트마다 페이지 수", required: false, default: "4" }
+      mode: { description: "auto / quality", required: false, default: "auto" }
+      gemini_key: { description: "테스트용 Gemini 키", required: false, default: "" }
+      assets_key: { description: "원본 스크린샷 묶음 열쇠", required: false, default: "" }
+permissions:
+  contents: write
+concurrency:
+  group: quality
+  cancel-in-progress: true
+jobs:
+  q:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read secrets from inputs
+        run: |
+          G=$(jq -r '.inputs.gemini_key // ""' "$GITHUB_EVENT_PATH")
+          A=$(jq -r '.inputs.assets_key // ""' "$GITHUB_EVENT_PATH")
+          [ -n "$G" ] && echo "::add-mask::$G" && echo "GEMINI_KEY=$G" >> "$GITHUB_ENV"
+          [ -n "$A" ] && echo "::add-mask::$A" && echo "ASSETS_KEY=$A" >> "$GITHUB_ENV"
+          true
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - name: Tools
+        run: |
+          sudo apt-get install -y -qq fonts-noto-cjk >/dev/null
+          if ! command -v kotlinc >/dev/null; then
+            curl -sSL -o k.zip https://github.com/JetBrains/kotlin/releases/download/v2.1.0/kotlin-compiler-2.1.0.zip && unzip -q k.zip && echo "$PWD/kotlinc/bin" >> "$GITHUB_PATH"
+          fi
+          curl -sSL -o json.jar https://repo1.maven.org/maven2/org/json/json/20240303/json-20240303.jar
+          pip install -q playwright && python -m playwright install --with-deps chromium >/dev/null
+      - name: Compile
+        run: kotlinc -version 2>&1; kotlinc app/src/main/java/com/example/mangalens/PageCore.kt tools/harness/Main.kt -cp json.jar -include-runtime -d h.jar 2>&1 | grep -v "^warning" || true; ls -la h.jar
+      - name: Capture pages
+        run: |
+          mkdir -p shots
+          if [ -n "$ASSETS_KEY" ]; then
+            openssl enc -d -aes-256-cbc -pbkdf2 -pass "pass:$ASSETS_KEY" -in e2e/assets.enc | tar xz -C /tmp
+            for f in /tmp/pages/p*.jpg; do cp "$f" "shots/local-$(basename $f .jpg)-p1.jpg"; done
+          fi
+          URLS="${{ github.event.inputs.urls }}"
+          [ -z "$URLS" ] && URLS="https://pocket.shonenmagazine.com/title/02674/episode/407983 https://shonenjumpplus.com/episode/9253191258174208273 https://comic-days.com/episode/12207421983473179403 https://tonarinoyj.jp/episode/12207421984576263567 https://www.sunday-webry.com/episode/12207421984624692297 https://kuragebunch.com/episode/12207421984508898972 https://comic-walker.com/detail/KC_013964_S/episodes/KC_0139640000300011_E https://www.ganganonline.com/title/2307/chapter/133754 https://championcross.jp/episodes/3f6eb513c6677 https://comic-zenon.com/episode/12207421984576569426"
+          timeout 1200 python tools/harness/capture.py shots "${{ github.event.inputs.pages }}" $URLS || true
+          ls shots
+      - name: Translate
+        env: { MODE: "${{ github.event.inputs.mode }}" }
+        run: |
+          java -cp h.jar:json.jar MainKt shots out 2>&1 | grep -v "RAW " | sed -E 's/AIza[0-9A-Za-z_-]+|AQ\.[0-9A-Za-z_.-]+/KEY/g'
+          cp shots/* out/
+      - name: Publish encrypted results
+        if: always()
+        run: |
+          [ -d out ] || exit 0
+          mv out e2e-out && tar czf r.tgz e2e-out
+          openssl rand -hex 32 > k
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass file:k -in r.tgz -out r.enc
+          openssl pkeyutl -encrypt -pubin -inkey e2e/pub.pem -in k -out k.enc
+          mkdir pub && cp r.enc k.enc pub/ && cd pub
+          git init -q && git checkout -q -b quality-results
+          git add . && git -c user.name=ci -c user.email=ci@example.com commit -qm "q $GITHUB_RUN_ID"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}.git" quality-results

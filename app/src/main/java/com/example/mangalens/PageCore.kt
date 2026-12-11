@@ -1,0 +1,402 @@
+package com.example.mangalens
+
+// 번역의 핵심 부분입니다. 안드로이드에 기대지 않는 순수 코틀린이라서, 같은 코드를 앱과 PC 점검 도구(tools/harness)가 함께 씁니다.
+// 앱은 화면을 찍어 이미지로 넘기고, 돌아온 결과를 화면에 그리기만 합니다.
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.atomic.AtomicBoolean
+
+/** 화면 좌표의 사각형 (left, top, right, bottom) */
+data class Box(val l: Int, val t: Int, val r: Int, val b: Int) {
+    val w get() = r - l
+    val h get() = b - t
+    val area get() = w.toLong().coerceAtLeast(0) * h.toLong().coerceAtLeast(0)
+    val cx get() = (l + r) / 2
+    val cy get() = (t + b) / 2
+    fun contains(x: Int, y: Int) = x in l until r && y in t until b
+    fun overlap(o: Box): Long {
+        val w = minOf(r, o.r) - maxOf(l, o.l)
+        val h = minOf(b, o.b) - maxOf(t, o.t)
+        return if (w > 0 && h > 0) w.toLong() * h else 0L
+    }
+    fun union(o: Box) = Box(minOf(l, o.l), minOf(t, o.t), maxOf(r, o.r), maxOf(b, o.b))
+    fun grow(dx: Int, dy: Int = dx) = Box(l - dx, t - dy, r + dx, b + dy)
+    fun clip(o: Box) = Box(l.coerceIn(o.l, o.r), t.coerceIn(o.t, o.b), r.coerceIn(o.l, o.r), b.coerceIn(o.t, o.b))
+    override fun toString() = "[$l,$t][$r,$b]"
+}
+
+/** 모델에 보내는 그림 한 장: JPEG(base64)과, 그 그림이 화면의 어디(area)를 찍은 것인지 */
+class Picture(val jpeg: String, val area: Box)
+
+/** 찾아서 번역한 글 덩어리 하나 (말풍선, 해설 상자, 그림 속 글씨) */
+data class Found(val box: Box, val source: String, val korean: String, val vertical: Boolean, val lines: Int) {
+    /** 원문 글자 한 개의 대략적인 크기(px). 번역 글씨 크기를 맞추는 데 씁니다. */
+    val glyph get() = ((if (vertical) box.w else box.h) / lines.coerceAtLeast(1)).coerceAtLeast(8)
+}
+
+/** 기기의 글자 인식기가 찾은 줄 하나 */
+data class Line(val box: Box, val text: String)
+
+class ApiException(val code: Int, message: String) : Exception(message)
+
+fun hasJapanese(s: String) = s.any { it in '぀'..'ヿ' || it in '一'..'鿿' }
+
+/**
+ * Gemini로 만화 페이지를 번역합니다. 그림을 통째로 보내 글자 위치·원문·번역을 한 번에 받습니다.
+ * 결과는 스트리밍으로 하나씩 도착하므로, 도착하는 대로 onFound가 불립니다(요청 스레드에서).
+ * 모델·키가 한도에 걸리거나 응답이 없으면 다음 모델·키로 넘어갑니다.
+ */
+class GeminiPages(private val log: (String) -> Unit = {}) {
+    var lang = "ja"
+    var glossary = ""
+    var keys: List<String> = emptyList()
+        set(value) { if (value != field) bad.clear(); field = value }
+    /** "fast": 가벼운 모델 먼저, "quality": 큰 모델 먼저 */
+    var mode = "auto"
+
+    var lastModel = ""
+        private set
+    var lastTrail = ""
+        private set
+
+    private val blocked = HashMap<String, Long>()  // 모델#키 → 다시 써 볼 수 있는 시각
+    private val missing = HashSet<String>()        // 이 키로 없는 모델
+    private val bad = HashSet<Int>()               // 잘못된 키 번호
+    private val noThinking = HashSet<String>()     // 생각 설정을 받지 않는 모델
+    private val noMedia = HashSet<String>()        // 해상도 설정을 받지 않는 모델
+    private val names = LinkedHashMap<String, String>() // 앞 페이지에서 배운 인물 이름
+    private val recent = ArrayDeque<String>()
+    private var lastSlot = ""
+    val notices = ArrayDeque<String>()
+
+    @Volatile private var live: HttpURLConnection? = null
+    private val cancelled = AtomicBoolean(false)
+
+    /** 다른 스레드에서 불러, 진행 중인 요청을 바로 끊습니다. (페이지가 넘어갔을 때) */
+    fun cancel() { cancelled.set(true); runCatching { live?.disconnect() } }
+
+    private fun models(): List<String> = when (mode) {
+        "quality" -> listOf("gemini-3.8-flash", "gemini-3.6-flash", "gemini-3-flash-preview", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite")
+        else -> listOf("gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.1-flash-lite", "gemini-3.8-flash", "gemini-3-flash-preview")
+    }
+
+    private fun now() = System.nanoTime() / 1_000_000
+
+    fun usable(): Boolean = keys.indices.any { it !in bad }
+    /** 모든 모델·키가 막혔을 때 가장 빨리 풀리는 시각(ms, now() 기준). 쓸 수 있는 게 있으면 0 */
+    fun waitMs(): Long {
+        val t = now()
+        val times = keys.indices.filter { it !in bad }.flatMap { k -> models().filter { it !in missing }.map { blocked["$it#$k"] ?: 0L } }
+        if (times.isEmpty()) return Long.MAX_VALUE
+        return (times.min() - t).coerceAtLeast(0)
+    }
+
+    /** 페이지 전체 번역 */
+    fun page(pic: Picture, onFound: (Found) -> Unit) = run(listOf(pic), pagePrompt(), onFound)
+
+    /** 놓친 글자가 있는 부분만 확대해 다시 번역 (여러 조각을 한 번에) */
+    fun recover(pics: List<Picture>, onFound: (Found) -> Unit) = run(pics, recoverPrompt(pics.size), onFound)
+
+    private fun run(pics: List<Picture>, prompt: String, onFound: (Found) -> Unit) {
+        cancelled.set(false)
+        if (keys.isEmpty()) throw ApiException(401, "Gemini API 키를 앱에 입력해 주세요")
+        val trail = mutableListOf<String>()
+        val slots = keys.indices.filter { it !in bad }.flatMap { k -> models().map { it to k } }
+            .sortedBy { if ("${it.first}#${it.second}" == lastSlot) 0 else 1 }
+        var net = false
+        var tried = 0
+        for ((model, k) in slots) {
+            if (cancelled.get()) throw InterruptedException()
+            if (model in missing || k in bad) continue
+            val id = "$model#$k"
+            if ((blocked[id] ?: 0L) > now()) continue
+            val short = model.removePrefix("gemini-") + if (keys.size > 1) " 키${k + 1}" else ""
+            val t0 = now()
+            tried++
+            var got = 0
+            try {
+                request(model, keys[k], pics, prompt) { got++; onFound(it) }
+                lastModel = model
+                lastSlot = id
+                trail.add("$short ✓")
+                lastTrail = trail.joinToString(" → ")
+                log("시도: $lastTrail")
+                return
+            } catch (e: ApiException) {
+                log("실패 $short ${e.code} ${e.message}")
+                trail.add("$short ${when (e.code) { 429 -> "한도"; 404 -> "없음"; in 500..599 -> "혼잡"; else -> "${e.code}" }}")
+                val msg = e.message.orEmpty()
+                when {
+                    e.code == 429 -> blocked[id] = now() + if (msg.contains("day", true) || msg.contains("daily", true)) untilPacificMidnight() else 61_000L
+                    e.code == 401 || e.code == 403 || (e.code == 400 && msg.contains("API key", true)) -> {
+                        bad.add(k); notices.add("API 키 ${k + 1}번을 확인해 주세요 ($msg)")
+                    }
+                    e.code == 404 || e.code == 400 -> missing.add(model)
+                    else -> blocked[id] = now() + 120_000L
+                }
+            } catch (e: java.io.IOException) {
+                if (cancelled.get()) throw InterruptedException()
+                log("네트워크 $short ${e.javaClass.simpleName} ${e.message}")
+                if (got > 0) { // 일부라도 받았으면 거기까지 씁니다.
+                    lastModel = model; trail.add("$short 일부"); lastTrail = trail.joinToString(" → "); return
+                }
+                trail.add("$short 응답없음(${(now() - t0) / 1000}초)")
+                blocked[id] = now() + 90_000L
+                net = true
+            }
+        }
+        lastTrail = trail.joinToString(" → ")
+        if (!usable()) throw ApiException(401, "쓸 수 있는 API 키가 없어요")
+        if (net) throw ApiException(599, "응답이 없어요 (인터넷 또는 서버 혼잡)")
+        throw ApiException(429, if (tried == 0) "지금 쓸 수 있는 모델이 없어요 (한도)" else "모든 모델의 한도를 썼어요")
+    }
+
+    private fun untilPacificMidnight(): Long {
+        val zone = java.time.ZoneId.of("America/Los_Angeles")
+        val t = java.time.ZonedDateTime.now(zone)
+        return java.time.Duration.between(t, t.toLocalDate().plusDays(1).atStartOfDay(zone)).toMillis() + 60_000L
+    }
+
+    private fun request(model: String, key: String, pics: List<Picture>, prompt: String, emit: (Found) -> Unit) {
+        val parts = JSONArray()
+        pics.forEachIndexed { i, p ->
+            if (pics.size > 1) parts.put(JSONObject().put("text", "Image ${i + 1}:"))
+            parts.put(JSONObject().put("inline_data", JSONObject().put("mime_type", "image/jpeg").put("data", p.jpeg)))
+        }
+        parts.put(JSONObject().put("text", prompt))
+        val config = JSONObject().put("responseMimeType", "application/json").put("temperature", 0.2)
+        if (model !in noThinking) config.put("thinkingConfig", JSONObject().put("thinkingLevel", "minimal"))
+        if (model !in noMedia) config.put("mediaResolution", "MEDIA_RESOLUTION_HIGH")
+        val body = JSONObject().put("contents", JSONArray().put(JSONObject().put("parts", parts))).put("generationConfig", config)
+
+        val http = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:streamGenerateContent?alt=sse").openConnection() as HttpURLConnection
+        live = http
+        val first = AtomicBoolean(false)
+        // 첫 응답이 16초 안에 안 오면 끊고 다음 모델로 넘어갑니다. (혼잡한 모델은 30초 넘게 아무것도 안 보내기도 합니다)
+        val watchdog = Thread {
+            try { Thread.sleep(16_000); if (!first.get()) { log("$model 첫 응답 16초 넘음"); runCatching { http.disconnect() } } } catch (_: InterruptedException) {}
+        }.apply { isDaemon = true; start() }
+        try {
+            if (cancelled.get()) throw InterruptedException()
+            http.requestMethod = "POST"
+            http.connectTimeout = 8000
+            http.readTimeout = 30000
+            http.doOutput = true
+            http.setRequestProperty("Content-Type", "application/json")
+            http.setRequestProperty("x-goog-api-key", key)
+            http.outputStream.use { it.write(body.toString().toByteArray()) }
+            val code = http.responseCode
+            if (code != 200) {
+                val err = http.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                val msg = runCatching { JSONObject(err).getJSONObject("error").optString("message") }.getOrDefault(err.take(200))
+                // 이 모델이 모르는 설정이면 빼고 다시 보냅니다.
+                if (code == 400 && msg.contains("thinking", true) && model !in noThinking) { noThinking.add(model); return request(model, key, pics, prompt, emit) }
+                if (code == 400 && (msg.contains("media", true) || msg.contains("resolution", true)) && model !in noMedia) { noMedia.add(model); return request(model, key, pics, prompt, emit) }
+                throw ApiException(code, msg)
+            }
+            val objects = ObjectStream()
+            val raw = StringBuilder()
+            var count = 0
+            http.inputStream.bufferedReader().use { reader ->
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    if (!line.startsWith("data:")) continue
+                    first.set(true)
+                    val chunk = runCatching { JSONObject(line.substring(5).trim()) }.getOrNull() ?: continue
+                    val partsOut = chunk.optJSONArray("candidates")?.optJSONObject(0)?.optJSONObject("content")?.optJSONArray("parts") ?: continue
+                    val text = (0 until partsOut.length()).joinToString("") { partsOut.getJSONObject(it).optString("text") }
+                    if (raw.length < 4000) raw.append(text)
+                    for (obj in objects.feed(text)) {
+                        log("RAW $model $obj")
+                        val f = parse(obj, pics) ?: continue
+                        count++
+                        remember(f.korean)
+                        emit(f)
+                    }
+                }
+            }
+            if (count == 0 && !Regex("\\[\\s*]").containsMatchIn(raw)) log("결과 없음 $model: ${raw.take(300)}")
+        } finally {
+            watchdog.interrupt()
+            live = null
+            runCatching { http.disconnect() }
+        }
+    }
+
+    private fun parse(raw: String, pics: List<Picture>): Found? {
+        val o = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+        o.optString("k").takeIf { it.isNotBlank() }?.let { learn(it) }
+        val ko = o.optString("t").trim()
+        val src = o.optString("s").trim()
+        if (ko.isEmpty() || (lang == "ja" && hasJapanese(ko))) return null
+        val b = o.optJSONArray("b") ?: return null
+        if (b.length() < 4) return null
+        val pic = pics.getOrNull((o.optInt("img", 1) - 1).coerceAtLeast(0)) ?: pics[0]
+        val a = pic.area
+        fun x(v: Int) = a.l + (v.coerceIn(0, 1000) * a.w / 1000)
+        fun y(v: Int) = a.t + (v.coerceIn(0, 1000) * a.h / 1000)
+        val box = Box(x(b.optInt(1)), y(b.optInt(0)), x(b.optInt(3)), y(b.optInt(2)))
+        if (box.w < 6 || box.h < 6) return null
+        val vertical = lang == "ja" && (o.optInt("v", 0) == 1 || box.h > box.w * 1.5)
+        return Found(box, src, ko, vertical, o.optInt("n", 1).coerceIn(1, 14))
+    }
+
+    private fun learn(k: String) = k.split(';').forEach { pair ->
+        val p = pair.split('=', limit = 2)
+        if (p.size == 2) {
+            val s = p[0].trim(); val ko = p[1].trim()
+            if (s.length in 1..12 && ko.length in 1..12 && !glossary.contains(s)) {
+                names.remove(s); names[s] = ko
+                while (names.size > 40) names.remove(names.keys.first())
+            }
+        }
+    }
+
+    private fun remember(t: String) { recent.addLast(t); while (recent.size > 8) recent.removeFirst() }
+
+    private fun extras(): String {
+        val gl = (glossary.lines().map { it.trim() }.filter { it.contains('=') } + names.map { "${it.key}=${it.value}" }).distinct()
+        return (if (gl.isEmpty()) "" else "\nGlossary (always use exactly these Korean names/terms):\n" + gl.joinToString("\n") + "\n") +
+            (if (recent.isEmpty()) "" else "\nLines from the previous page (keep names and speech style consistent):\n" + recent.joinToString("\n") { "- $it" } + "\n")
+    }
+
+    private val source get() = if (lang == "ja") "Japanese" else "English"
+
+    private fun rules() = """
+        Translation rules:
+        - Natural Korean as in official Korean manga releases. Decide who speaks to whom and keep 반말/존댓말 consistent.
+        - Translate the meaning and emotion, not word by word, but translate everything that is written: keep every verb, object,
+          negation, question and tense. Never add or drop content. Keep "…", "!", "?" and ~.
+        - Never use the Korean hanja reading for an ordinary word: 人 → 사람 (not 인), 子 → 아이, 大人 → 어른, 一人 → 혼자, 前 → 앞/전.
+          Only names are transliterated. Read a name from its own kanji and furigana, every syllable (薫子 かおるこ → 카오루코).
+        - Double negatives keep their meaning: 謝りに行かないやつじゃない → "사과하러 안 갈 애가 아니야".
+        - A sentence split over several bubbles: translate it as one sentence split over those bubbles in the same order.
+        - Interjections (えっ, なっ, はっ) are exclamations (어?, 뭐?!, 헉), never names.
+        - Correct Korean spacing (띄어쓰기). Short enough to fit the bubble. No notes or explanations.
+    """.trimIndent()
+
+    private fun output(multi: Boolean) = """
+        Output ONLY a JSON array, one object per text block, in reading order. Keys:
+        ${if (multi) "\"img\": the image number this block is in,\n        " else ""}"b": [ymin, xmin, ymax, xmax] of the block's original lettering${if (multi) " in that image" else ""}, normalized 0-1000, tight around the letters
+        "s": the original text exactly as printed (no furigana)
+        "t": the Korean translation
+        "v": 1 if the original is written vertically, else 0
+        "n": number of lines (columns if vertical) of the original
+        "k": optional, personal names in this block as "原文=한글;原文=한글"
+        Output [] if there is no text to translate.
+    """.trimIndent()
+
+    private fun pagePrompt() = """
+        You are a professional manga translator. This is a phone screenshot of a $source manga or webtoon reader.
+        Find EVERY piece of $source text that belongs to the comic artwork and translate it into Korean.
+
+        Include: speech bubbles, thought bubbles, narration boxes, text written directly on the art (monologue, shouts, large
+        stylized words), signs, notes, title lettering, and sound effects that are clearly readable words. Small text and text in
+        narrow or oddly shaped bubbles count too. Go panel by panel, top to bottom and right to left, and check every corner.
+        One block = one bubble or one separate piece of lettering. Vertical columns of one bubble form one block.
+        If two bubbles touch, they are still two blocks.
+
+        Ignore: furigana (tiny kana beside kanji), Korean text, page numbers, the phone status bar, and the reader website/app
+        itself — its toolbars and buttons (拡大, 全画面, 移動, ヨコ読み, コメント, シェア), the episode title and date shown
+        outside the comic, ads and app-install banners. Text drawn inside a cover or promo image is artwork.
+
+        ${rules()}
+        ${extras()}
+        ${output(false)}
+    """.trimIndent()
+
+    private fun recoverPrompt(n: Int) = """
+        You are a professional manga translator. ${if (n > 1) "These $n images are zoomed parts" else "This image is a zoomed part"} of a $source manga page.
+        Translate every piece of $source comic text visible in ${if (n > 1) "each image" else "the image"} into Korean: bubbles, narration,
+        lettering on the art, readable sound effects. Text cut off at the image edge: translate only if you can read it fully.
+        Ignore furigana, Korean text and the reader app's buttons.
+
+        ${rules()}
+        ${extras()}
+        ${output(n > 1)}
+    """.trimIndent()
+}
+
+/** 스트리밍으로 조금씩 오는 JSON 배열에서 완성된 {객체}를 하나씩 꺼냅니다. */
+class ObjectStream {
+    private var depth = 0
+    private var inString = false
+    private var escaped = false
+    private val cur = StringBuilder()
+    fun feed(chunk: String): List<String> {
+        val out = mutableListOf<String>()
+        for (c in chunk) {
+            if (depth == 0) { if (c == '{') { depth = 1; cur.setLength(0); cur.append(c) }; continue }
+            cur.append(c)
+            if (inString) when { escaped -> escaped = false; c == '\\' -> escaped = true; c == '"' -> inString = false }
+            else when (c) { '"' -> inString = true; '{' -> depth++; '}' -> { depth--; if (depth == 0) out.add(cur.toString()) } }
+        }
+        return out
+    }
+}
+
+/**
+ * 받은 결과를 화면에 올릴지 정합니다. 앱과 점검 도구가 같은 규칙을 씁니다.
+ *  - 이미 올린 상자와 크게 겹치면(작은 쪽의 40% 넘게) 버립니다. 겹쳐 쌓인 상자는 읽을 수 없습니다.
+ *  - 화면의 20%를 넘게 덮는 상자는 버립니다.
+ *  - 기기가 읽은 원문 줄(lines)이 상자 가장자리에 걸치면 상자를 넓혀 원문이 삐져나오지 않게 합니다.
+ */
+class Board(private val screen: Box) {
+    val shown = mutableListOf<Found>()
+
+    fun accept(f0: Found, lines: List<Line>, avoid: List<Box> = emptyList()): Found? {
+        var f = f0.copy(box = f0.box.clip(screen))
+        if (f.box.area > screen.area / 5) return null
+        if (avoid.any { it.overlap(f.box) * 2 > f.box.area }) return null
+        // 원문 줄 중심이 상자(조금 넓힌) 안에 있으면 그 줄 전체를 덮도록 넓힙니다. 단, 너무 커지면 그대로 둡니다.
+        val reach = f.box.grow(maxOf(f.box.w, f.box.h) / 8)
+        val inside = lines.filter { reach.contains(it.box.cx, it.box.cy) && hasSource(it.text) }
+        if (inside.isNotEmpty()) {
+            val u = inside.fold(f.box) { acc, l -> acc.union(l.box) }
+            if (u.area <= f.box.area * 2.2) f = f.copy(box = u.grow(2).clip(screen))
+        }
+        val clash = shown.firstOrNull { minOf(it.box.area, f.box.area) > 0 && it.box.overlap(f.box) * 10 > minOf(it.box.area, f.box.area) * 4 }
+        if (clash != null) return null
+        shown.add(f)
+        return f
+    }
+
+    private fun hasSource(s: String) = hasJapanese(s) || s.count { it.isLetter() } >= 2
+
+    /** 기기가 읽었지만 아직 번역 상자가 덮지 않은 원문 줄들 */
+    fun uncovered(lines: List<Line>, lang: String): List<Line> = lines.filter { l ->
+        val real = if (lang == "ja") l.text.count { hasJapanese(it.toString()) } >= 2 else l.text.count { it.isLetter() } >= 3
+        real && shown.none { it.box.grow(maxOf(6, it.glyph / 2)).contains(l.box.cx, l.box.cy) }
+    }
+
+    companion object {
+        /** 놓친 줄들을 가까운 것끼리 묶어, 확대해서 다시 볼 영역(최대 3개)을 만듭니다. */
+        fun regions(missed: List<Line>, screen: Box, maxRegions: Int = 3): List<Box> {
+            if (missed.isEmpty()) return emptyList()
+            val minSide = minOf(screen.w, screen.h) * 2 / 5
+            var boxes = missed.map { l ->
+                val g = minOf(l.box.w, l.box.h).coerceAtLeast(12)
+                var b = l.box.grow(g * 3)
+                // 너무 작으면 모델이 주변 맥락을 못 보므로 최소 크기를 둡니다.
+                if (b.w < minSide) b = b.grow((minSide - b.w) / 2, 0)
+                if (b.h < minSide) b = b.grow(0, (minSide - b.h) / 2)
+                b.clip(screen)
+            }
+            // 겹치는 영역은 합칩니다.
+            var merged = true
+            while (merged) {
+                merged = false
+                loop@ for (i in boxes.indices) for (j in i + 1 until boxes.size) if (boxes[i].overlap(boxes[j]) > 0) {
+                    val u = boxes[i].union(boxes[j])
+                    boxes = boxes.filterIndexed { k, _ -> k != i && k != j } + u
+                    merged = true
+                    break@loop
+                }
+            }
+            return boxes.sortedByDescending { it.area }.take(maxRegions).sortedBy { it.t }
+        }
+    }
+}
