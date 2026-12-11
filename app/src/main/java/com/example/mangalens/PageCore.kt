@@ -67,6 +67,7 @@ class GeminiPages(private val log: (String) -> Unit = {}) {
     private val bad = HashSet<Int>()               // 잘못된 키 번호
     private val noThinking = HashSet<String>()     // 생각 설정을 받지 않는 모델
     private val noMedia = HashSet<String>()        // 해상도 설정을 받지 않는 모델
+    private val noSchema = HashSet<String>()       // 응답 형식 지정을 받지 않는 모델
     private val names = LinkedHashMap<String, String>() // 앞 페이지에서 배운 인물 이름
     private val recent = ArrayDeque<String>()
     private var lastSlot = ""
@@ -168,6 +169,8 @@ class GeminiPages(private val log: (String) -> Unit = {}) {
         }
         parts.put(JSONObject().put("text", prompt))
         val config = JSONObject().put("responseMimeType", "application/json").put("temperature", 0.2)
+        // 응답 형식을 고정합니다. (가벼운 모델이 가끔 깨진 JSON을 보내 페이지 전체를 놓치는 일을 막습니다)
+        if (model !in noSchema) config.put("responseSchema", schema(pics.size > 1))
         if (model !in noThinking) config.put("thinkingConfig", JSONObject().put("thinkingLevel", "minimal"))
         if (model !in noMedia) config.put("mediaResolution", "MEDIA_RESOLUTION_HIGH")
         val body = JSONObject().put("contents", JSONArray().put(JSONObject().put("parts", parts))).put("generationConfig", config)
@@ -195,6 +198,7 @@ class GeminiPages(private val log: (String) -> Unit = {}) {
                 // 이 모델이 모르는 설정이면 빼고 다시 보냅니다.
                 if (code == 400 && msg.contains("thinking", true) && model !in noThinking) { noThinking.add(model); return request(model, key, pics, prompt, emit) }
                 if (code == 400 && (msg.contains("media", true) || msg.contains("resolution", true)) && model !in noMedia) { noMedia.add(model); return request(model, key, pics, prompt, emit) }
+                if (code == 400 && msg.contains("schema", true) && model !in noSchema) { noSchema.add(model); return request(model, key, pics, prompt, emit) }
                 throw ApiException(code, msg)
             }
             val objects = ObjectStream()
@@ -224,6 +228,19 @@ class GeminiPages(private val log: (String) -> Unit = {}) {
             live = null
             runCatching { http.disconnect() }
         }
+    }
+
+    private fun schema(multi: Boolean): JSONObject {
+        fun t(type: String) = JSONObject().put("type", type)
+        val props = JSONObject()
+            .put("box_2d", t("ARRAY").put("items", t("INTEGER")))
+            .put("s", t("STRING")).put("t", t("STRING"))
+            .put("v", t("INTEGER")).put("n", t("INTEGER")).put("k", t("STRING"))
+        val order = JSONArray()
+        if (multi) { props.put("img", t("INTEGER")); order.put("img") }
+        listOf("box_2d", "s", "t", "v", "n", "k").forEach { order.put(it) }
+        val required = JSONArray().put("box_2d").put("s").put("t").apply { if (multi) put("img") }
+        return t("ARRAY").put("items", t("OBJECT").put("properties", props).put("required", required).put("propertyOrdering", order))
     }
 
     private fun parse(raw: String, pics: List<Picture>): Found? {
