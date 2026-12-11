@@ -182,11 +182,6 @@ class OverlayService : Service() {
         }
     }
 
-    private fun buttonRect(): Rect? {
-        val lp = button?.layoutParams as? WindowManager.LayoutParams ?: return null
-        return Rect(lp.x, lp.y, lp.x + lp.width, lp.y + lp.height).apply { inset(-dp(8), -dp(8)) }
-    }
-
     // ---------------- 화면을 지켜보다가, 새 장면에서 멈추면 번역합니다 ----------------
 
     private fun startLoop() {
@@ -456,10 +451,6 @@ class OverlayService : Service() {
         button?.let { val blp = it.layoutParams; wm.removeView(it); wm.addView(it, blp) }
     }
 
-    private fun overlapArea(a: Rect, b: Rect): Long {
-        val r = Rect(a)
-        return if (r.intersect(b)) r.width().toLong() * r.height() else 0L
-    }
 
     private fun clearOverlay() {
         bubbleViews.forEach { runCatching { wm.removeView(it) } }
