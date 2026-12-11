@@ -657,6 +657,15 @@ class OverlayService : Service() {
                             area > 0 && existingArea > 0 && overlap * 10 >= area * 8 &&
                                 overlap * 10 >= existingArea * 6
                         }
+                        // 이미 붙은 번역 상자와 크게 겹치면(작은 쪽의 40% 넘게) 새 상자를 붙이지 않습니다.
+                        // 겹쳐 쌓인 상자는 둘 다 읽을 수 없게 됩니다. 먼저 온(위치를 확인한) 번역을 남깁니다.
+                        val clash = if (tooBig || dupAt >= 0) -1 else bubbleItems.indexOfFirst { existing ->
+                            if (existing in oldBubbles) return@indexOfFirst false
+                            val a1 = bubble.box.width().toLong() * bubble.box.height()
+                            val a2 = existing.box.width().toLong() * existing.box.height()
+                            minOf(a1, a2) > 0 && overlapArea(existing.box, bubble.box) * 10 > minOf(a1, a2) * 4
+                        }
+                        if (clash >= 0) { mlog("SKIP 겹침 '${bubble.text}' ~ '${bubbleItems[clash].text}'"); return@sink }
                         if (tooBig) mlog("SKIP 너무 큼 '${bubble.text}' ${bubble.box.toShortString()}")
                         else if (dupAt >= 0) mlog("SKIP 중복 '${bubble.text}' ~ '${bubbleItems[dupAt].text}'")
                         if (!tooBig && dupAt < 0) {

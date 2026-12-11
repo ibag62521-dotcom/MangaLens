@@ -10,6 +10,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -477,6 +478,13 @@ class MangaTranslator {
             val http = url.openConnection() as HttpURLConnection
             // 취소되면(페이지가 넘어가면) 응답을 기다리며 막혀 있는 연결을 바로 끊습니다.
             val killer = launch(Dispatchers.Default) { try { awaitCancellation() } finally { runCatching { http.disconnect() } } }
+            // 첫 글자가 16초 안에 오지 않으면 끊고 다음 모델로 넘어갑니다. 실측에서 혼잡한 모델이 35초 동안 아무것도
+            // 보내지 않아 그 페이지가 통째로 번역되지 않았습니다. 일단 받기 시작하면 끝까지 기다립니다.
+            val firstData = java.util.concurrent.atomic.AtomicBoolean(false)
+            val watchdog = launch(Dispatchers.Default) {
+                delay(16_000)
+                if (!firstData.get()) { mlog("네트워크 ${c.model} 첫 응답 16초 넘음 → 다음 모델"); runCatching { http.disconnect() } }
+            }
             try {
                 http.requestMethod = "POST"
                 http.connectTimeout = 6000
@@ -499,6 +507,7 @@ class MangaTranslator {
                 while (true) {
                     val line = reader.readLine() ?: break
                     if (!line.startsWith("data:")) continue
+                    firstData.set(true)
                     val chunk = runCatching { JSONObject(line.substring(5).trim()) }.getOrNull() ?: continue
                     chunk.optJSONObject("promptFeedback")?.optString("blockReason")?.takeIf { it.isNotEmpty() }
                         ?.let { reason = it }
@@ -526,6 +535,7 @@ class MangaTranslator {
                         throw EmptyResult("응답을 읽지 못했어요 (${c.model}): ${body2.take(100)}")
                 }
             } finally {
+                watchdog.cancel()
                 killer.cancel()
                 http.disconnect()
             }
