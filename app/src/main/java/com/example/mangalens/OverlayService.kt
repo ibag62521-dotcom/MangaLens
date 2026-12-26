@@ -187,6 +187,17 @@ class OverlayService : Service() {
 
     // ---------------- 화면을 지켜보다가, 새 장면에서 멈추면 번역합니다 ----------------
 
+    private val edgeUiWords = listOf(
+        "拡大", "全画面", "移動", "ヨコ読み", "タテ読み", "コメント", "シェア",
+        "次の話", "前の話", "目次", "お気に入り", "http", ".com", ".jp"
+    )
+
+    private fun isEdgeUi(l: Line, crop: Rect): Boolean {
+        val margin = crop.height() / 16
+        val atEdge = l.box.cy < crop.top + margin || l.box.cy > crop.bottom - margin
+        return atEdge && l.box.w > l.box.h && edgeUiWords.any { l.text.contains(it, ignoreCase = true) }
+    }
+
     private fun startLoop() {
         loop?.cancel()
         loop = scope.launch {
@@ -200,7 +211,7 @@ class OverlayService : Service() {
             mlog("loop 시작 mode=$mode lang=$lang")
             while (isActive) {
                 try {
-                    delay(150)
+                    delay(80)
                     if (SystemClock.elapsedRealtime() - beat > 5000) {
                         beat = SystemClock.elapsedRealtime()
                         mlog("상태: frame=${frame?.let { "${it.width}x${it.height}" }} stable=$stable done=${done != null} bubbles=${bubbleViews.size}")
@@ -230,11 +241,10 @@ class OverlayService : Service() {
                     if (fresh && bubbleViews.isNotEmpty() && !force) {
                         mlog("CLEAR 화면 바뀜 ${"%.2f".format(ratio ?: 1f)} 말풍선 ${bubbleViews.size}개 밝기 ${done?.average()?.toInt()}→${now.average().toInt()} frame=${System.identityHashCode(shot)}")
                         clearOverlay()
-                        done = null; stable = 0
-                        continue
+                        done = null; stable = 0; nextRequest = 0L
                     }
                     stable = if (moving) 0 else stable + 1
-                    // 페이지 그림이 다 그려질 때까지(0.45초 넘게 그대로일 때) 기다립니다. 덜 그려진 화면을 번역하면 요청이 낭비됩니다.
+                    // 페이지 그림이 멈추자마자(약 0.24초 유지) 바로 번역을 시작합니다.
                     if (stable < 3 || !fresh || SystemClock.elapsedRealtime() < nextRequest) continue
 
                     val key = "$lang/$mode"
@@ -254,7 +264,7 @@ class OverlayService : Service() {
                         mlog("STALE 번역 중 화면 바뀜")
                         clearOverlay()
                         done = null
-                        nextRequest = SystemClock.elapsedRealtime() + 300
+                        nextRequest = SystemClock.elapsedRealtime() + 120
                         null
                     } finally {
                         button?.text = if (paused) "▶" else "Ⅱ"
@@ -291,14 +301,17 @@ class OverlayService : Service() {
         } finally { guard.cancel() }
     }
 
-    private fun encode(shot: Bitmap, area: Rect, zoom: Boolean = false): String {
+    private fun encode(shot: Bitmap, area: Rect, zoom: Boolean = false, split: Boolean = false): String {
         val region = Bitmap.createBitmap(shot, area.left, area.top, area.width(), area.height())
         val long = maxOf(region.width, region.height)
-        // 페이지 전체는 원래 해상도 그대로(긴 변 2400px까지), 다시 보는 조각은 1280px 이상으로 키워 보냅니다.
-        val scale = if (zoom) (1280f / long).coerceIn(1f, 2.5f) else minOf(1f, 2400f / long)
-        val sent = if (scale != 1f) Bitmap.createScaledBitmap(region, (region.width * scale).toInt(), (region.height * scale).toInt(), true) else region
-        val out = ByteArrayOutputStream()
-        sent.compress(Bitmap.CompressFormat.JPEG, 92, out)
+        // 분할 전송은 조각당 1440px(페이지 전체 약 2700px 해상도), 한 장 전송은 1800px로 맞춰 화질 손실 없이 전송 시간을 크게 줄입니다.
+        val cap = if (split) 1440f else 1800f
+        val scale = if (zoom) (1280f / long).coerceIn(1f, 2.5f) else minOf(1f, cap / long)
+        val sent = if (scale != 1f) {
+            Bitmap.createScaledBitmap(region, (region.width * scale).toInt().coerceAtLeast(1), (region.height * scale).toInt().coerceAtLeast(1), true)
+        } else region
+        val out = ByteArrayOutputStream(64 * 1024)
+        sent.compress(Bitmap.CompressFormat.JPEG, 85, out)
         if (sent !== region) sent.recycle()
         if (region !== shot) region.recycle()
         return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
@@ -333,7 +346,7 @@ class OverlayService : Service() {
             var checked: Bitmap? = null
             var changedFrames = 0
             while (true) {
-                delay(350)
+                delay(220)
                 val latest = frame ?: continue
                 if (latest === checked || latest === shot) continue
                 checked = latest
@@ -403,7 +416,8 @@ class OverlayService : Service() {
                     label = "오프라인(Gemma 4)"
                 }
                 else -> {
-                    stream { c, emit -> engine.pageSplit(crop.toBox(), { encode(shot, it.toRect()) }, emit, c) }
+                    val tall = crop.height() >= crop.width() * 1.3
+                    stream { c, emit -> engine.pageSplit(crop.toBox(), { encode(shot, it.toRect(), split = tall) }, emit, c) }
                     label = "Gemini ${engine.lastModel.removePrefix("gemini-")}"
                     val trail = engine.lastTrail
                     // 놓친 글자: 기기가 읽었는데 번역 상자가 덮지 않은 원문 줄.
@@ -421,8 +435,8 @@ class OverlayService : Service() {
                     // (번역이 2개 이하로 적게 나왔으면 만화 영역을 가늠할 수 없으니 화면 전체를 봅니다)
                     val zone = if (board.shown.size < 3) null else
                         board.shown.map { it.box }.reduceOrNull { a, b -> a.union(b) }?.grow(shot.width / 12, shot.height / 14)
-                    val missed = board.uncovered(all, lang).filter { l ->
-                        (zone == null || zone.contains(l.box.cx, l.box.cy)) && norm(l.text) !in notComic
+                    val missed = board.uncovered(all, lang, bubbleRects.map { it.toBox() }).filter { l ->
+                        (zone == null || zone.contains(l.box.cx, l.box.cy)) && norm(l.text) !in notComic && !isEdgeUi(l, crop)
                     }
                     // 최대 두 번까지: 놓친 줄이 있는 부분을 확대해 다시 번역합니다.
                     var pending = missed
@@ -435,14 +449,17 @@ class OverlayService : Service() {
                         val before = count
                         val ok = try {
                             val hints = regions.map { r -> pending.filter { r.contains(it.box.cx, it.box.cy) }.map { it.text } }
-                            stream { c, emit -> engine.recover(regions.map { Picture(encode(shot, it.toRect(), zoom = true), it) }, hints, emit, c) }
+                            stream { c, emit ->
+                                val pics = regions.map { r -> java.util.concurrent.CompletableFuture.supplyAsync { Picture(encode(shot, r.toRect(), zoom = true), r) } }.map { it.join() }
+                                engine.recover(pics, hints, emit, c)
+                            }
                             true
                         } catch (e: ApiException) { mlog("RECOVER 실패 ${e.code} ${e.message}"); false }
                         recovered += count - before
                         mlog("RECOVER(${round}차) 영역 ${regions.size}곳 → ${count - before}개 추가")
                         if (!ok) { incomplete = true; break }
                         val sent = pending.filter { l -> regions.any { it.contains(l.box.cx, l.box.cy) } }
-                        val still = board.uncovered(pending, lang)
+                        val still = board.uncovered(pending, lang, bubbleRects.map { it.toBox() })
                         // 확대해서 물었는데도 번역이 안 나온 줄은 만화 글자가 아니었던 것(로고·메뉴 등)으로 기억합니다.
                         // (요청이 실패했거나 아직 묻지 못한 줄은 기억하지 않습니다)
                         still.filter { it in sent }.forEach { notComic.add(norm(it.text)) }
@@ -465,7 +482,7 @@ class OverlayService : Service() {
                 "$label · 말풍선 ${count}개 · ${secs}초 (첫 말풍선 ${if (firstMs < 0) "-" else "${firstMs / 100 / 10.0}초"})" +
                     if (recovered > 0) "\n놓친 글자 ${recovered}개를 다시 찾아 번역했어요" else "")
             engine.notices.toList().takeIf { it.isNotEmpty() }?.let { engine.notices.clear(); toast(it.joinToString("\n")) }
-            2000L
+            600L
         } catch (e: ApiException) {
             old.forEach { o -> bubbleItems.indexOf(o).takeIf { it >= 0 }?.let { removeBubbleAt(it) } }
             engine.notices.toList().takeIf { it.isNotEmpty() }?.let { engine.notices.clear(); toast(it.joinToString("\n")) }
@@ -505,11 +522,17 @@ class OverlayService : Service() {
         val spot = place(Rect(box.centerX() - width / 2, box.centerY() - height / 2, box.centerX() + width / 2, box.centerY() + height / 2), screen.width(), screen.height())
         val lp = params(width, height).apply { x = spot.left; y = spot.top }
         wm.addView(view, lp)
+        val placedRect = Rect(lp.x, lp.y, lp.x + width, lp.y + height)
         bubbleViews.add(view)
-        bubbleRects.add(Rect(lp.x, lp.y, lp.x + width, lp.y + height))
+        bubbleRects.add(placedRect)
         bubbleItems.add(bubble)
-        // 버튼이 말풍선에 가려지지 않게 맨 위로 올립니다.
-        button?.let { val blp = it.layoutParams; wm.removeView(it); wm.addView(it, blp) }
+        // 말풍선이 떠 있는 버튼 자리와 겹칠 때만 버튼을 맨 위로 올립니다. (매번 빼고 다시 넣으면 화면 갱신이 느려집니다)
+        button?.let { btn ->
+            if (buttonRect()?.let { Rect.intersects(it, placedRect) } == true) {
+                val blp = btn.layoutParams
+                runCatching { wm.removeView(btn); wm.addView(btn, blp) }
+            }
+        }
     }
 
 

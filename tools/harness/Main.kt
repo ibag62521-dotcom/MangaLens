@@ -10,21 +10,21 @@ import javax.imageio.IIOImage
 import javax.imageio.ImageIO
 import javax.imageio.ImageWriteParam
 
-fun jpeg(img: BufferedImage, area: Box, maxSide: Int = 2400): String {
-    var sub = img.getSubimage(area.l, area.t, area.w, area.h)
+fun jpeg(img: BufferedImage, area: Box, maxSide: Int = 1800): String {
+    val sub = img.getSubimage(area.l, area.t, area.w, area.h)
     val scale = maxSide.toDouble() / maxOf(sub.width, sub.height)
     val rgb = BufferedImage(
-        if (scale < 1) (sub.width * scale).toInt() else sub.width,
-        if (scale < 1) (sub.height * scale).toInt() else sub.height, BufferedImage.TYPE_INT_RGB
+        if (scale < 1) (sub.width * scale).toInt().coerceAtLeast(1) else sub.width,
+        if (scale < 1) (sub.height * scale).toInt().coerceAtLeast(1) else sub.height, BufferedImage.TYPE_INT_RGB
     )
     rgb.createGraphics().apply {
         setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR)
         drawImage(sub, 0, 0, rgb.width, rgb.height, null); dispose()
     }
-    val out = ByteArrayOutputStream()
+    val out = ByteArrayOutputStream(64 * 1024)
     val w = ImageIO.getImageWritersByFormatName("jpeg").next()
     w.output = ImageIO.createImageOutputStream(out)
-    w.write(null, IIOImage(rgb, null, null), w.defaultWriteParam.apply { compressionMode = ImageWriteParam.MODE_EXPLICIT; compressionQuality = 0.92f })
+    w.write(null, IIOImage(rgb, null, null), w.defaultWriteParam.apply { compressionMode = ImageWriteParam.MODE_EXPLICIT; compressionQuality = 0.85f })
     w.dispose()
     return Base64.getEncoder().encodeToString(out.toByteArray())
 }
@@ -92,7 +92,8 @@ fun main(args: Array<String>) {
                     val ok = board.accept(f, emptyList())
                     say("  ${if (ok != null) "ADD " else "SKIP"} ${f.box} v=${if (f.vertical) 1 else 0} '${f.source.replace("\n", " ")}' → '${f.korean.replace("\n", " ")}'")
                 }
-                if (split) engine.pageSplit(screen, { jpeg(img, it) }, emit) else engine.page(Picture(jpeg(img, screen), screen), emit)
+                val tall = screen.h >= screen.w * 1.3
+                if (split) engine.pageSplit(screen, { jpeg(img, it, if (tall) 1440 else 1800) }, emit) else engine.page(Picture(jpeg(img, screen, 1800), screen), emit)
                 break
             } catch (e: ApiException) {
                 say("  ERROR ${e.code} ${e.message} (wait ${engine.waitMs()}ms)")

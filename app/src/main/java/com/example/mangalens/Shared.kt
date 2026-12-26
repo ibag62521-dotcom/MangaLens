@@ -62,13 +62,13 @@ fun translationPrompt(
         "[furigana] is the reading of kanji in that line. Read ALL of it in order and never drop a syllable " +
         "(e.g. 薫子 [かおるこ] => 카오루코, NOT 카오코; 昴 [すばる] => 스바루). Write personal names the way official Korean releases do.\n\n" +
         "Rules:\n" +
-        "- Translate the meaning and feeling, not word by word, in natural colloquial Korean. Keep 반말/존댓말 consistent per speaker.\n" +
-        "- Translate EVERY content word (verbs, objects, adverbs); dropping a verb is an error. Double negatives keep their meaning: " +
-        "〜ないやつじゃない = \"〜 안 할 사람이 아니다\" (e.g. あそこで謝りに行かないやつじゃないもの => \"거기서 사과하러 안 갈 애가 아니잖아\").\n" +
+        "- Translate the meaning and feeling in natural colloquial Korean. Keep 반말/존댓말 strictly consistent per speaker: NEVER mix 반말 and 존댓말 inside one bubble or across consecutive bubbles of one split sentence.\n" +
+        "- Translate EVERY content word (verbs, objects, modifiers); never drop or truncate words (仲良し => 친한 사이, 不審者 => 수상한 사람, 面白すぎ => 너무 웃겨/재밌어). Keep negations, double negatives, and cut-off negations exact: " +
+        "〜ないやつじゃない = \"〜 안 할 애가 아니잖아\", …いや 仲良しではな― = \"…아니 친한 사이는 아니—\".\n" +
         "- Translate kanji words by MEANING, never by Korean hanja reading: 人 → 사람 (NOT 인), あの人 → 그 사람, 子 → 아이 (NOT 자), " +
-        "大人 → 어른, 一人 → 혼자. Only names are transliterated.\n" +
+        "大人 → 어른, 一人 → 혼자, 他人 → 남/모르는 사람, 普段/平素 → 평소. Only names are transliterated.\n" +
         "- A sentence running across several lines must read as one Korean sentence split across them in order.\n" +
-        "- Correct Korean word spacing (띄어쓰기). Keep \"…\", \"!\" and \"?\". Short enough for a speech bubble. No notes.\n" +
+        "- Pure Korean only (no kana/kanji). Express trailing っ/ッ naturally (は〜〜っ… => \"하~~…\"), not mechanical \"읏\". Correct Korean spacing (띄어쓰기). Keep \"…\", \"!\" and \"?\". Short enough for a speech bubble. No notes.\n" +
         "- Output ONLY a JSON array of exactly ${items.size} Korean strings in the same order.\n\n" +
         "Examples: まさかもう… => \"설마 벌써…\" / 早く着きすぎたな… => \"너무 일찍 왔네…\" / えっ… => \"어…?\"\n\n" +
         glossaryText + context + "Lines:\n" + lines.joinToString("\n")
@@ -89,7 +89,7 @@ fun mlog(s: String) { android.util.Log.i("MangaLens", s.take(900)) }
 fun paperColor(bitmap: android.graphics.Bitmap, box: android.graphics.Rect): Int {
     val count = IntArray(16)
     val r = LongArray(16); val g = LongArray(16); val b = LongArray(16)
-    val steps = 24
+    val steps = 12
     for (iy in 0..steps) for (ix in 0..steps) {
         val x = (box.left + box.width() * ix / steps).coerceIn(0, bitmap.width - 1)
         val y = (box.top + box.height() * iy / steps).coerceIn(0, bitmap.height - 1)

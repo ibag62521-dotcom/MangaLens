@@ -27,21 +27,40 @@ class TextFinder(private val lang: String) {
 
     /** 화면(crop 부분)의 글자 줄들. 좌표는 화면 기준입니다. */
     suspend fun read(bitmap: Bitmap, crop: Rect): List<Line> {
-        val region = Bitmap.createBitmap(bitmap, crop.left, crop.top, crop.width(), crop.height())
+        val region = if (crop.left == 0 && crop.top == 0 && crop.width() == bitmap.width && crop.height() == bitmap.height) bitmap
+            else Bitmap.createBitmap(bitmap, crop.left, crop.top, crop.width(), crop.height())
+        val long = maxOf(region.width, region.height)
+        // 초고해상도(QHD+ 등) 화면은 긴 변 2200px로 맞춰 인식률을 유지하면서 기기 OCR 속도를 높입니다.
+        val scale = if (long > 2200) 2200f / long else 1f
+        val input = if (scale < 1f) {
+            Bitmap.createScaledBitmap(region, (region.width * scale).toInt().coerceAtLeast(1), (region.height * scale).toInt().coerceAtLeast(1), true)
+        } else region
         try {
-            val result = recognizer.process(InputImage.fromBitmap(region, 0)).await()
+            val result = recognizer.process(InputImage.fromBitmap(input, 0)).await()
             return result.textBlocks.flatMap { it.lines }.mapNotNull { l ->
                 val r = l.boundingBox ?: return@mapNotNull null
-                Line(Box(r.left + crop.left, r.top + crop.top, r.right + crop.left, r.bottom + crop.top), l.text)
+                Line(
+                    Box(
+                        (r.left / scale).toInt() + crop.left,
+                        (r.top / scale).toInt() + crop.top,
+                        (r.right / scale).toInt() + crop.left,
+                        (r.bottom / scale).toInt() + crop.top
+                    ),
+                    l.text
+                )
             }
         } finally {
+            if (input !== region && input !== bitmap) input.recycle()
             if (region !== bitmap) region.recycle()
         }
     }
 
     /** 가까운 줄끼리 묶어 말풍선 단위로 만듭니다. (오프라인 번역·점검용) */
     fun blocks(lines: List<Line>, bitmap: Bitmap): List<OcrItem> {
-        val real = lines.filter { if (lang == "ja") hasJapanese(it.text) else it.text.count { c -> c.isLetter() } >= 2 }
+        val real = lines.filter { l ->
+            val foreign = if (lang == "ja") hasJapanese(l.text) else l.text.count { c -> c.isLetter() } >= 2
+            foreign && !(l.text.count(::isHangul) >= 2 && !hasJapanese(l.text))
+        }
         val groups = mutableListOf<MutableList<Line>>()
         for (l in real) {
             val g = minOf(l.box.w, l.box.h)
@@ -55,10 +74,18 @@ class TextFinder(private val lang: String) {
             val vertical = lang == "ja" && grp.count { it.box.h > it.box.w * 1.2 } * 2 > grp.size
             // 세로쓰기는 오른쪽 줄부터, 가로쓰기는 위 줄부터 읽습니다.
             val ordered = if (vertical) grp.sortedByDescending { it.box.r } else grp.sortedBy { it.box.t }
+            // 한자 줄 옆에 붙은 작은 가나 줄(후리가나)은 본문에 섞어 중복 번역되지 않도록 따로 뺍니다.
+            val kanjiLines = if (lang == "ja") ordered.filter { it.text.any(::isKanji) } else emptyList()
+            val mainThick = if (kanjiLines.isNotEmpty()) kanjiLines.map { minOf(it.box.w, it.box.h) }.sorted()[kanjiLines.size / 2] else 0
+            val (ruby, main0) = if (kanjiLines.isNotEmpty() && ordered.size > 1) {
+                ordered.partition { it.text.none(::isKanji) && it.text.any(::isKana) && minOf(it.box.w, it.box.h) * 10 <= mainThick * 8 }
+            } else emptyList<Line>() to ordered
+            val main = main0.ifEmpty { ordered }
             val box = grp.fold(grp[0].box) { a, l -> a.union(l.box) }
-            val glyph = grp.map { minOf(it.box.w, it.box.h) }.sorted()[grp.size / 2]
+            val glyph = main.map { minOf(it.box.w, it.box.h) }.sorted()[main.size / 2]
             val rect = box.grow(glyph / 4).toRect().apply { intersect(0, 0, bitmap.width, bitmap.height) }
-            OcrItem(ordered.joinToString(if (lang == "ja") "" else " ") { it.text }, "", rect, glyph, vertical, paperColor(bitmap, rect))
+            val sep = if (lang == "ja") "" else " "
+            OcrItem(main.joinToString(sep) { it.text }, ruby.joinToString(sep) { it.text }, rect, glyph, vertical, paperColor(bitmap, rect))
         }.sortedWith(compareBy({ it.box.top / 200 }, { -it.box.right }))
     }
 

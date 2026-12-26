@@ -6,6 +6,7 @@ import com.google.ai.edge.litertlm.ConversationConfig
 import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
 import com.google.ai.edge.litertlm.SamplerConfig
+import com.google.ai.edge.litertlm.ThinkingConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -83,13 +84,18 @@ class OfflineTranslator(private val context: Context, private val modelPath: Str
             val extractor = StringArrayExtractor()
             var index = 0
             var received = 0
-            engine
-                .createConversation(ConversationConfig(samplerConfig = SamplerConfig(topK = 10, topP = 0.95, temperature = 0.2)))
-                .use { conversation ->
-                    conversation.sendMessageAsync(prompt).collect { chunk ->
+            val sampler = SamplerConfig(topK = 10, topP = 0.95, temperature = 0.2)
+            // Gemma 4 기본 생각(thinking) 토큰 생성을 꺼서 기기 안에서 첫 번역이 바로 나오게 합니다.
+            val conversation = runCatching {
+                engine.createConversation(ConversationConfig(samplerConfig = sampler, thinkingConfig = ThinkingConfig(enableThinking = false, thinkingTokenBudget = 0)))
+            }.getOrElse {
+                engine.createConversation(ConversationConfig(samplerConfig = sampler))
+            }
+            conversation.use { conv ->
+                conv.sendMessageAsync(prompt).collect { chunk ->
                         for (ko in extractor.feed(chunk.toString())) {
                             received++
-                            val text = ko.trim()
+                            val text = (if (lang == "ja") cleanKorean(ko) else ko.trim()).orEmpty()
                             if (text.isNotEmpty()) {
                                 recent.addLast(text)
                                 if (recent.size > 4) recent.removeFirst()
